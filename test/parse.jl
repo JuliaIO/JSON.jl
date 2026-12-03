@@ -512,6 +512,18 @@ end
     @test JSON.parse("\"\\ud800\\u0041\"") == "\ud800A"
     @test JSON.parse("\"\\ud800\\ud800\"") == "\ud800\ud800"
     @test JSON.parse("\"\\udc00\\ud800\\udc00\"") == "\udc00\U10000"
+    # escapes at each offset of the 8-byte words that unescaping copies, next to the string's end,
+    # and as the whole string; String and byte-vector input
+    for n in 0:17, (esc, dec) in ("\\n" => "\n", "\\\"" => "\"", "\\\\" => "\\", "\\u00e9" => "é",
+                                  "\\uD83D\\uDE00" => "😀", "\\ud800" => "\ud800")
+        a, b = "a"^n, "é"^(n % 5)
+        for (s, x) in ("\"$a$esc$b\"" => "$a$dec$b", "[\"$esc$a\",\"$a$esc\"]" => ["$dec$a", "$a$dec"],
+                       "{\"$a$esc\":\"$esc$esc$a\"}" => Dict("$a$dec" => "$dec$dec$a"))
+            @test JSON.parse(s) == x
+            @test JSON.parse(Vector{UInt8}(s)) == x
+        end
+    end
+    @test_throws ArgumentError JSON.parse("[\"" * "a"^9 * "\\x" * "a"^9 * "\"]")
     x = JSON.parse("\"\\u0061\"")
     @test x == "a"
     x = JSON.parse("\"\\u2028\"")

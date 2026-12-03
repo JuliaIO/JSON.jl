@@ -171,12 +171,39 @@ end
     return len + 4
 end
 
+# the high bit of each byte of the result is set where `w` holds a `\`; exact up to and
+# including the first such byte (a later byte can be flagged without holding one)
+@inline function backslashbytes(w::UInt64)
+    x = w ⊻ 0x5c5c5c5c5c5c5c5c
+    return (x - 0x0101010101010101) & ~x & 0x8080808080808080
+end
+
 # unsafe because we're not checking that src or dst are valid pointers
 # NOR are we checking that up to `n` bytes after dst are also valid to write to
 function unsafe_unescape_to_buffer(src::Ptr{UInt8}, n::Int, dst::Ptr{UInt8})
     len = 1
     i = 1
     while i <= n
+        if ENDIAN_BOM == 0x04030201
+            # copy the bytes before the next `\` 8 at a time. Every escape is longer than
+            # what it decodes to, so `len <= i`, and a word stored at `len` ends within `dst`'s
+            # `n` bytes. The bytes it stores from the `\` on are overwritten by what follows or
+            # lie past the decoded length.
+            while i + 7 <= n
+                w = unsafe_load(Ptr{UInt64}(src + (i - 1)))
+                unsafe_store!(Ptr{UInt64}(dst + (len - 1)), w)
+                m = backslashbytes(w)
+                if m != 0
+                    k = trailing_zeros(m) >> 3
+                    i += k
+                    len += k
+                    break
+                end
+                i += 8
+                len += 8
+            end
+            i > n && break
+        end
         b = unsafe_load(src, i)
         if b == UInt8('\\')
             i += 1
