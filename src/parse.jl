@@ -478,7 +478,11 @@ end
 # builds an Object from parsed key-value pairs: a new key is appended after the
 # latest leaf node. Once the object has 5 keys, a set tracks the keys seen so far;
 # the first repeated key after that builds a table of each key's node, so repeated
-# keys are overwritten without scanning the list
+# keys are overwritten without scanning the list.
+# An untyped parse can also follow a template (see `Template`), an object parsed just before
+# at the same place in the document. While each key is the template's next key, it
+# reuses the template's key `String` and is appended without a duplicate check (a parsed
+# object holds each key once, so a run of its keys in order has no repeats).
 mutable struct ObjectClosure{K,V,T}
     root::Object{K,V}
     obj::Object{K,V}
@@ -486,9 +490,66 @@ mutable struct ObjectClosure{K,V,T}
     nodes::Union{Nothing,Dict{K,Object{K,V}}}
     count::Int
     ctx::T # the null value/diagnostic context of an untyped parse, or a typed style
+    # whether every key so far was the template's next key, and the template's next node
+    follows::Bool
+    template::Union{Nothing,Object{K,V}}
 end
 
-ObjectClosure(obj::Object{K,V}, ctx::T) where {K,V,T} = ObjectClosure{K,V,T}(obj, obj, nothing, nothing, 0, ctx)
+ObjectClosure(obj::Object{K,V}, ctx::T, template::Union{Nothing,Object{K,V}}=nothing) where {K,V,T} =
+    ObjectClosure{K,V,T}(obj, obj, nothing, nothing, 0, ctx, template !== nothing, template)
+
+# whether an unescaped key holds the bytes of `s`; a loop rather than a `memcmp` call, as keys are short
+@inline function samebytes(k::PtrString, s::String)
+    n = k.len
+    n == sizeof(s) || return false
+    GC.@preserve s begin
+        p = pointer(s)
+        for i = 1:n
+            unsafe_load(k.ptr, i) == unsafe_load(p, i) || return false
+        end
+    end
+    return true
+end
+
+# for a key of an untyped parse: whether it follows the template, the key `String`, and the
+# template for its value
+@inline function untypedkey!(oc::ObjectClosure{K,V}, k) where {K,V}
+    if oc.follows
+        t = oc.template
+        if t !== nothing && k isa PtrString && !k.escaped && samebytes(k, _k(t)::K)
+            ch = _ch(t)
+            oc.template = ch isa Object{K,V} ? ch : nothing
+            return true, _k(t)::K, Template(_v(t))
+        end
+        endtemplate!(oc)
+    end
+    return false, _objectkey(oc.ctx, K, k)::K, Template(nothing)
+end
+
+# adds a key: appended when it follows the template, otherwise checked for a repeat
+@inline function addkey!(oc::ObjectClosure{K,V}, follows::Bool, key, val) where {K,V}
+    follows || return insert_or_overwrite!(oc, key, val)
+    oc.count += 1
+    oc.obj = Object{K,V}(oc.obj, key, val)
+    return
+end
+
+# stops following the template; from here on keys are checked as `insert_or_overwrite!` does,
+# with the set it would have built by now
+@noinline function endtemplate!(oc::ObjectClosure{K,V}) where {K,V}
+    oc.follows = false
+    oc.template = nothing
+    if oc.count >= 5
+        keys = sizehint!(Set{K}(), max(16, oc.count))
+        node = _ch(oc.root)
+        while node isa Object{K,V}
+            push!(keys, _k(node)::K)
+            node = _ch(node)
+        end
+        oc.keys = keys
+    end
+    return
+end
 
 @inline function insert_or_overwrite!(oc::ObjectClosure{K,V}, key, val) where {K,V}
     # Scan at most four entries before allocating a hash table for larger objects.
@@ -568,6 +629,12 @@ _objectkey(st::StructStyle, ::Type{K}, k) where {K} = StructUtils.liftkey(st, K,
 _customstyle(ctx) = ctx isa StructStyle && !(ctx isa _DefaultReadStyle)
 
 function (oc::ObjectClosure{K,V})(k, v) where {K,V}
+    if V === Any && !(oc.ctx isa StructStyle)
+        # an untyped parse. A single `applyvalue` call: a second one, with another closure type,
+        # made inference widen this recursion and box its arguments.
+        follows, key, template = untypedkey!(oc, k)
+        return applyvalue(val -> addkey!(oc, follows, key, val), v, oc.ctx, template)
+    end
     # a custom style's hooks give values of any type, and handing one to the callback below
     # would be a dynamic call, which `juliac --trim` can't compile
     V === Any && !_customstyle(oc.ctx) &&
@@ -577,12 +644,31 @@ function (oc::ObjectClosure{K,V})(k, v) where {K,V}
     return pos
 end
 
+# The value parsed just before at the same place in a document of repeated shapes, or
+# `nothing`: for an element of an array, the element before it (for the first element, the
+# first element of the template array); for an object's value, the template object's value
+# under the same key. An untyped parse reuses a template object's keys (see `ObjectClosure`).
+struct Template
+    value::Any
+end
+
+# the first node of a template object
+templatenode(t::Template) = (v = t.value; v isa Object{String,Any} && (ch = _ch(v)) isa Object{String,Any} ? ch : nothing)
+
+# the template for an element of `arr` (the array being built): the element before it, or for
+# the first element, `first`. Only objects and arrays use one.
+@inline elementtemplate(arr::Vector{Any}, first::Template, v::LazyValues) =
+    gettype(v) == JSONTypes.OBJECT || gettype(v) == JSONTypes.ARRAY ?
+        (isempty(arr) ? first : Template(@inbounds arr[end])) : Template(nothing)
+
 # generic apply `f` to LazyValue, using default types to materialize, depending on type
-function applyvalue(f, x::LazyValues, null)
+applyvalue(f, x::LazyValues, null) = applyvalue(f, x, null, Template(nothing))
+
+function applyvalue(f, x::LazyValues, null, template::Template)
     type = gettype(x)
     if type == JSONTypes.OBJECT
         obj = Object{String,Any}()
-        pos = applyobject(_contextcallback(null, ObjectClosure(obj, null)), x)
+        pos = applyobject(_contextcallback(null, ObjectClosure(obj, null, templatenode(template))), x)
         f(obj)
         return pos
     elseif type == JSONTypes.ARRAY
@@ -590,7 +676,11 @@ function applyvalue(f, x::LazyValues, null)
         # a reallocation in many cases
         arr = Vector{Any}(undef, 16)
         resize!(arr, 0)
-        pos = applyarray(_contextcallback(null, (_, v) -> applyvalue(val -> push!(arr, val), v, null)), x)
+        # each element's template is the element before it; the first element's is the first
+        # element of the template array
+        t = template.value
+        first = Template(t isa Vector{Any} && !isempty(t) ? @inbounds(t[1]) : nothing)
+        pos = applyarray(_contextcallback(null, (_, v) -> applyvalue(val -> push!(arr, val), v, null, elementtemplate(arr, first, v))), x)
         f(arr)
         return pos
     elseif type == JSONTypes.STRING
