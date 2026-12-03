@@ -37,9 +37,11 @@ sizeguess(_) = 512
 # not finish, so they are written as `string(x)`, like `Module`, `Function`, and `Type` values.
 const RuntimeMetadata = Union{Method, Core.MethodInstance, Core.CodeInstance, Core.CodeInfo,
     Core.MethodTable, Core.MethodMatch, Core.TypeName, Core.TypeMapEntry, Core.TypeMapLevel,
-    GlobalRef, Base.InterpreterIP, Base.StackTraces.StackFrame,
-    # defined only on some supported Julia versions
-    (getfield(Core, name) for name in (:Binding, :BindingPartition, :MethodCache, :DebugInfo) if isdefined(Core, name))...}
+    Core.Binding, GlobalRef, Base.InterpreterIP, Base.StackTraces.StackFrame,
+    # Julia 1.12 and later; `Union{}` adds nothing on older versions
+    isdefined(Core, :BindingPartition) ? Core.BindingPartition : Union{},
+    isdefined(Core, :MethodCache) ? Core.MethodCache : Union{},
+    isdefined(Core, :DebugInfo) ? Core.DebugInfo : Union{}}
 
 const StringLike = Union{Enum, AbstractChar, VersionNumber, Cstring, Cwstring, UUID, Dates.TimeType, Type, Logging.LogLevel, RuntimeMetadata}
 
