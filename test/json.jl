@@ -80,6 +80,28 @@ struct FloatRationalStyle <: JSON.JSONStyle end
 JSON.lower(::FloatRationalStyle, x::Rational) = float(x)
 JSON.applyany(::ClosedStyle, f, k, v) = throw(ArgumentError("closed"))
 
+struct OneFieldWrite
+    alpha::Int
+end
+struct FourFieldWrite
+    alpha::Int
+    beta::Int
+    gamma::Int
+    delta::Int
+end
+jsonfields(x) = JSON.json(x)
+
+# StructUtils' `lowerfieldname` (2.13) hands the writer each field name's string, made once
+@testset "struct field names are written without allocating" begin
+    @test JSON.json(FourFieldWrite(1, 2, 3, 4)) == "{\"alpha\":1,\"beta\":2,\"gamma\":3,\"delta\":4}"
+    if isdefined(JSON.StructUtils, :lowerfieldname)
+        one, four = OneFieldWrite(1), FourFieldWrite(1, 2, 3, 4)
+        jsonfields(one); jsonfields(four)
+        # a `String` per field name before: three more for four fields than for one
+        @test @allocations(jsonfields(four)) <= @allocations(jsonfields(one))
+    end
+end
+
 @testset "JSON.json" begin
 
 @testset "Basics" begin
