@@ -493,12 +493,15 @@ end
 # or `convert(::Type{Symbol}, ::PtrString)` would invalidate every compiled
 # `convert(String, ::Any)` or `convert(Symbol, ::Any)` call when JSON loads.
 function Base.String(x::PtrString)
-    if x.escaped
-        m = mem(x.len)
-        slen = GC.@preserve m unsafe_unescape_to_buffer(x.ptr, x.len, pointer(m))
-        return _tostr(m, slen)
-    end
+    x.escaped && return unescapedstring(x)
     return unsafe_string(x.ptr, x.len)
+end
+
+# an escaped string, decoded; kept out of `String` so that stays small enough to inline
+@noinline function unescapedstring(x::PtrString)
+    m = mem(x.len)
+    slen = GC.@preserve m unsafe_unescape_to_buffer(x.ptr, x.len, pointer(m))
+    return _tostr(m, slen)
 end
 
 # StructUtils' selectors (`propertynames`, `hasproperty`) turn keys into Symbols with this helper.
