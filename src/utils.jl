@@ -183,13 +183,15 @@ end
 function unsafe_unescape_to_buffer(src::Ptr{UInt8}, n::Int, dst::Ptr{UInt8})
     len = 1
     i = 1
+    # the last position a whole word can start at (none on a big-endian machine)
+    last8 = ENDIAN_BOM == 0x04030201 ? n - 7 : 0
     while i <= n
-        if ENDIAN_BOM == 0x04030201
+        if i <= last8
             # copy the bytes before the next `\` 8 at a time. Every escape is longer than
             # what it decodes to, so `len <= i`, and a word stored at `len` ends within `dst`'s
             # `n` bytes. The bytes it stores from the `\` on are overwritten by what follows or
             # lie past the decoded length.
-            while i + 7 <= n
+            while i <= last8
                 w = unsafe_load(Ptr{UInt64}(src + (i - 1)))
                 unsafe_store!(Ptr{UInt64}(dst + (len - 1)), w)
                 m = backslashbytes(w)
