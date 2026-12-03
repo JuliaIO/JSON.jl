@@ -477,14 +477,11 @@ struct PtrString
     escaped::Bool
 end
 
-# an escaped string is decoded into the storage of a new `String`; `_tostr` then shortens that
-# String to the decoded length in place, copying only when the two lengths fall on different
-# sides of the collector's small-object size limit
 if VERSION < v"1.11"
-    mem(n) = Base.StringVector(n)
+    mem(n) = Vector{UInt8}(undef, n)
     _tostr(m::Vector{UInt8}, slen) = ccall(:jl_array_to_string, Ref{String}, (Any,), resize!(m, slen))
 else
-    mem(n) = Base.StringMemory(n)
+    mem(n) = Memory{UInt8}(undef, n)
     _tostr(m::Memory{UInt8}, slen) = ccall(:jl_genericmemory_to_string, Ref{String}, (Any, Int), m, slen)
 end
 
@@ -493,15 +490,12 @@ end
 # or `convert(::Type{Symbol}, ::PtrString)` would invalidate every compiled
 # `convert(String, ::Any)` or `convert(Symbol, ::Any)` call when JSON loads.
 function Base.String(x::PtrString)
-    x.escaped && return unescapedstring(x)
+    if x.escaped
+        m = mem(x.len)
+        slen = GC.@preserve m unsafe_unescape_to_buffer(x.ptr, x.len, pointer(m))
+        return _tostr(m, slen)
+    end
     return unsafe_string(x.ptr, x.len)
-end
-
-# an escaped string, decoded; kept out of `String` so that stays small enough to inline
-@noinline function unescapedstring(x::PtrString)
-    m = mem(x.len)
-    slen = GC.@preserve m unsafe_unescape_to_buffer(x.ptr, x.len, pointer(m))
-    return _tostr(m, slen)
 end
 
 # StructUtils' selectors (`propertynames`, `hasproperty`) turn keys into Symbols with this helper.
