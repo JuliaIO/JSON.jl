@@ -549,12 +549,36 @@ Selectors._getindex(x::LazyValues, S::typeof(~), key::Colon) =
 const SIMPLEESCAPES = mapreduce(c -> UInt128(1) << UInt8(c), |, "\"\\/bfnrt")
 @inline ishexbyte(b) = UInt8('0') <= b <= UInt8('9') || UInt8('a') <= (b | 0x20) <= UInt8('f')
 
+# the high bit of each byte of the result is set where `w` holds a `"`, a `\` or a control
+# character (below 0x20): the bytes that end a run of plain string bytes. Exact up to and
+# including the first such byte; a later byte can be flagged without being one.
+@inline function stringstopbytes(w::UInt64)
+    q = w ⊻ 0x2222222222222222
+    s = w ⊻ 0x5c5c5c5c5c5c5c5c
+    return (((q - 0x0101010101010101) & ~q) | ((s - 0x0101010101010101) & ~s) |
+        ((w - 0x2020202020202020) & ~w)) & 0x8080808080808080
+end
+
+# the first position at or after `pos` holding a `"`, `\` or control character, checking 8
+# bytes at a time while 8 remain; once fewer remain, the first position not yet checked
+@inline function skipplainbytes(buf, pos, len)
+    if ENDIAN_BOM == 0x04030201
+        GC.@preserve buf while pos + 7 <= len
+            m = stringstopbytes(unsafe_load(Ptr{UInt64}(pointer(buf, pos))))
+            m == 0 || return pos + (trailing_zeros(m) >> 3)
+            pos += 8
+        end
+    end
+    return pos
+end
+
 # the position of the closing quote of a string whose first `\` is at `pos`. Validates each
 # escape (`\` and one of `"\/bfnrt`, or `\u` and four hex digits) and rejects raw control
 # characters. Kept out of `parsestring` so its loop stays small for strings without escapes;
 # one call scans the whole escaped remainder.
 @noinline function escapedend(buf, pos::Int, len::Int)
     while true
+        pos = skipplainbytes(buf, pos, len)
         pos > len && invalid(UnexpectedEOF, buf, pos, "string")
         b = getbyte(buf, pos)
         b == UInt8('"') && return pos
@@ -602,6 +626,7 @@ function parsestring(x::LazyValue)
     end
     pos += 1
     spos = pos
+    pos = skipplainbytes(buf, pos, len)
     @nextbyte(false)
     while b != UInt8('"')
         # disallow raw control characters within a JSON string
