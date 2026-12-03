@@ -1144,6 +1144,43 @@ end
     @test_throws ArgumentError JSON.parse("{}"; duplicate_keys=:keep_first)
 end
 
+@testset "objects with the keys of the object before them" begin
+    # an object with the same keys in the same order as the one before it in an array (or at the
+    # same place in the element before) shares that object's key Strings
+    x = JSON.parse("[{\"id\":1,\"name\":\"a\",\"u\":{\"k\":[{\"z\":1}]}},{\"id\":2,\"name\":\"b\",\"u\":{\"k\":[{\"z\":2}]}}]")
+    k1, k2 = collect(keys(x[1])), collect(keys(x[2]))
+    @test k1 == k2 == ["id", "name", "u"] && all(pointer.(k1) .== pointer.(k2))
+    @test pointer(only(keys(x[1].u))) == pointer(only(keys(x[2].u)))
+    @test pointer(only(keys(x[1].u.k[1]))) == pointer(only(keys(x[2].u.k[1])))
+    # an object's value that is an object follows the value before it, as in a map of ids to records
+    m = JSON.parse("{\"x1\":{\"id\":1,\"tags\":[{\"t\":1}]},\"x2\":{\"id\":2,\"tags\":[{\"t\":2}]},\"n\":3,\"x3\":{\"id\":3}}")
+    @test pointer(first(keys(m.x1))) == pointer(first(keys(m.x2)))
+    @test pointer(only(keys(m.x1.tags[1]))) == pointer(only(keys(m.x2.tags[1])))
+    @test m == JSON.Object("x1" => JSON.Object("id" => 1, "tags" => [JSON.Object("t" => 1)]),
+                           "x2" => JSON.Object("id" => 2, "tags" => [JSON.Object("t" => 2)]), "n" => 3, "x3" => JSON.Object("id" => 3))
+    @test x == [JSON.Object("id" => 1, "name" => "a", "u" => JSON.Object("k" => [JSON.Object("z" => 1)])),
+                JSON.Object("id" => 2, "name" => "b", "u" => JSON.Object("k" => [JSON.Object("z" => 2)]))]
+    # keys that stop following the template: reordered, missing, extra, repeated (last value wins),
+    # escaped, and more than the 5 keys after which a set tracks them
+    ks = ["a", "b", "c", "d", "e", "f", "g"]
+    obj(pairs) = "{" * join(("\"$k\":$v" for (k, v) in pairs), ",") * "}"
+    for second in (ks, reverse(ks), ks[1:3], vcat(ks, ["h", "i"]), vcat(ks[1:2], ["a"]), vcat(ks, ["c"]),
+                   vcat(ks[1:6], ["a", "g", "b"]), ["\\u0061", "b"], ["a", "a"], String[], vcat(ks, ks))
+        pairs2 = [k => i for (i, k) in enumerate(second)]
+        for s in ("[" * obj(k => 0 for k in ks) * "," * obj(pairs2) * "]",
+                  obj(k => 0 for k in ks) * "\n" * obj(pairs2))
+            y = JSON.parse(s; jsonlines=!startswith(s, "["))
+            expected = JSON.Object{String,Any}()
+            for (k, v) in pairs2
+                expected[k == "\\u0061" ? "a" : k] = v
+            end
+            @test y[2] == expected
+            @test collect(keys(y[2])) == collect(keys(expected))
+            @test y[1] == JSON.Object{String,Any}(k => 0 for k in ks)
+        end
+    end
+end
+
 @testset "Any and Object targets materialize like the untyped parse" begin
     s = "{\"i\":1,\"f\":1.5,\"s\":\"x\",\"t\":true,\"n\":null,\"a\":[1,{\"b\":2}],\"big\":123456789012345678901234567890,\"bf\":1e400}"
     x = JSON.parse(s, Any)
