@@ -561,7 +561,7 @@ end
 
 # the first position at or after `pos` holding a `"`, `\` or control character, checking 8
 # bytes at a time while 8 remain; once fewer remain, the first position not yet checked
-@noinline function skipplainbytes(buf, pos, len)
+@inline function skipplainbytes(buf, pos, len)
     if ENDIAN_BOM == 0x04030201
         GC.@preserve buf while pos + 7 <= len
             m = stringstopbytes(unsafe_load(Ptr{UInt64}(pointer(buf, pos))))
