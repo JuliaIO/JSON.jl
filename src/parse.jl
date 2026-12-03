@@ -511,24 +511,32 @@ ObjectClosure(obj::Object{K,V}, ctx::T, template::Union{Nothing,Object{K,V}}=not
     return true
 end
 
-# for a key of an untyped parse: whether it follows the template, the key `String`, and the
-# template for its value
-@inline function untypedkey!(oc::ObjectClosure{K,V}, k) where {K,V}
+# for a key of an untyped parse: whether it follows the template, and if so the template's key
+# `String` (otherwise `""`), and the template for its value: the template's value under the same
+# key, or for a key off the template, the value before it in this object
+@inline function followtemplate!(oc::ObjectClosure{K,V}, k, v) where {K,V}
+    # only an object or array value uses a template
+    container = gettype(v) == JSONTypes.OBJECT || gettype(v) == JSONTypes.ARRAY
     if oc.follows
         t = oc.template
         if t !== nothing && k isa PtrString && !k.escaped && samebytes(k, _k(t)::K)
             ch = _ch(t)
             oc.template = ch isa Object{K,V} ? ch : nothing
-            return true, _k(t)::K, Template(_v(t))
+            return true, _k(t)::K, Template(container ? _v(t) : nothing)
         end
         endtemplate!(oc)
     end
-    return false, _objectkey(oc.ctx, K, k)::K, Template(nothing)
+    # a key off the template: its value's template is the value before it in this object, as in
+    # a map from ids to records
+    last = oc.obj
+    return false, "", Template(container && last !== oc.root ? _v(last) : nothing)
 end
 
-# adds a key: appended when it follows the template, otherwise checked for a repeat
-@inline function addkey!(oc::ObjectClosure{K,V}, follows::Bool, key, val) where {K,V}
-    follows || return insert_or_overwrite!(oc, key, val)
+# adds key `k` (the template's `key` when it follows the template): appended when it follows the
+# template, otherwise checked for a repeat. The key String is made here, after the value, as
+# the closure that calls this runs once the value is parsed.
+@inline function addkey!(oc::ObjectClosure{K,V}, k, follows::Bool, key::String, val) where {K,V}
+    follows || return insert_or_overwrite!(oc, _objectkey(oc.ctx, K, k), val)
     oc.count += 1
     oc.obj = Object{K,V}(oc.obj, key, val)
     return
@@ -631,9 +639,11 @@ _customstyle(ctx) = ctx isa StructStyle && !(ctx isa _DefaultReadStyle)
 function (oc::ObjectClosure{K,V})(k, v) where {K,V}
     if V === Any && !(oc.ctx isa StructStyle)
         # an untyped parse. A single `applyvalue` call: a second one, with another closure type,
-        # made inference widen this recursion and box its arguments.
-        follows, key, template = untypedkey!(oc, k)
-        return applyvalue(val -> addkey!(oc, follows, key, val), v, oc.ctx, template)
+        # made inference widen this recursion and box its arguments. The key `String` is made in
+        # the callback (`addkey!`): making it here enlarges this method's frame, which every key
+        # pays for.
+        follows, key, template = followtemplate!(oc, k, v)
+        return applyvalue(val -> addkey!(oc, k, follows, key, val), v, oc.ctx, template)
     end
     # a custom style's hooks give values of any type, and handing one to the callback below
     # would be a dynamic call, which `juliac --trim` can't compile
@@ -647,7 +657,9 @@ end
 # The value parsed just before at the same place in a document of repeated shapes, or
 # `nothing`: for an element of an array, the element before it (for the first element, the
 # first element of the template array); for an object's value, the template object's value
-# under the same key. An untyped parse reuses a template object's keys (see `ObjectClosure`).
+# under the same key, or for a key off the template, the value before it in the same object.
+# Only object and array values use one. An untyped parse reuses a template object's keys (see
+# `ObjectClosure`).
 struct Template
     value::Any
 end

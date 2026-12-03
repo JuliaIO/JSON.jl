@@ -1152,6 +1152,12 @@ end
     @test k1 == k2 == ["id", "name", "u"] && all(pointer.(k1) .== pointer.(k2))
     @test pointer(only(keys(x[1].u))) == pointer(only(keys(x[2].u)))
     @test pointer(only(keys(x[1].u.k[1]))) == pointer(only(keys(x[2].u.k[1])))
+    # an object's value that is an object follows the value before it, as in a map of ids to records
+    m = JSON.parse("{\"x1\":{\"id\":1,\"tags\":[{\"t\":1}]},\"x2\":{\"id\":2,\"tags\":[{\"t\":2}]},\"n\":3,\"x3\":{\"id\":3}}")
+    @test pointer(first(keys(m.x1))) == pointer(first(keys(m.x2)))
+    @test pointer(only(keys(m.x1.tags[1]))) == pointer(only(keys(m.x2.tags[1])))
+    @test m == JSON.Object("x1" => JSON.Object("id" => 1, "tags" => [JSON.Object("t" => 1)]),
+                           "x2" => JSON.Object("id" => 2, "tags" => [JSON.Object("t" => 2)]), "n" => 3, "x3" => JSON.Object("id" => 3))
     @test x == [JSON.Object("id" => 1, "name" => "a", "u" => JSON.Object("k" => [JSON.Object("z" => 1)])),
                 JSON.Object("id" => 2, "name" => "b", "u" => JSON.Object("k" => [JSON.Object("z" => 2)]))]
     # keys that stop following the template: reordered, missing, extra, repeated (last value wins),
