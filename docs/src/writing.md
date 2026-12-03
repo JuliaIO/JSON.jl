@@ -38,6 +38,8 @@ The [`JSON.json`](@ref) function accepts a wide range of Julia types and transfo
 
 For values that don't fall into one of the above categories, `JSON.lower` will be called allowing a "domain transformation" from Julia value to an appropriate representation of the categories above.
 
+Types, modules, functions, and Julia's code and method objects (`Method`, `Core.CodeInfo`, `GlobalRef`, stack frames, and the `Base.InterpreterIP` entries of a backtrace) are written as strings (`string(x)`), not as objects of their fields.
+
 ## Customizing JSON Output
 
 [`JSON.json`](@ref) supports numerous keyword arguments to control how data is serialized:

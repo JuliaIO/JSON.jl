@@ -962,4 +962,24 @@ end
     @test JSON.json(a) == "[\"x\",1,[\"x\",1],null]"
 end
 
+@testset "Julia code and method objects are written as strings (#565)" begin
+    # walking their fields crashed the process on Julia 1.12 and 1.13
+    m = first(methods(sin))
+    ci = only(code_lowered(sin, (Float64,)))
+    ip = Base.InterpreterIP(ci, 1, Main)
+    tn = Base.unwrap_unionall(Vector).name
+    for x in (m, ci, ip, tn, GlobalRef(Base, :sin), GlobalRef(Base, :sin).binding)
+        @test JSON.json(x) == JSON.json(string(x))
+    end
+    @test JSON.json(GlobalRef(Base, :sin)) == "\"Base.sin\""
+    ex = Meta.lower(Main, :(f(x) = 1))
+    @test JSON.json(ex) == "{\"head\":\"thunk\",\"args\":[$(JSON.json(string(ex.args[1])))]}"
+    # the backtrace a log record carries for `exception=(err, catch_backtrace())`
+    bt = Union{Ptr{Nothing}, Base.InterpreterIP}[Ptr{Nothing}(1), ip]
+    @test JSON.json(bt) == "[$(JSON.json(string(bt[1]))),$(JSON.json(string(ip)))]"
+    st = stacktrace()
+    @test JSON.json(st) == JSON.json(map(string, st))
+    @test JSON.json(Dict(m => 1)) == "{$(JSON.json(string(m))):1}"
+end
+
 end # @testset "JSON.json"

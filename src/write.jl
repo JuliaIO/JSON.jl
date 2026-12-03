@@ -29,7 +29,19 @@ sizeguess(::Null) = 4
 sizeguess(::Omit) = 0
 sizeguess(_) = 512
 
-const StringLike = Union{Enum, AbstractChar, VersionNumber, Cstring, Cwstring, UUID, Dates.TimeType, Type, Logging.LogLevel}
+# Julia's own code, method, type-name, and global-binding objects, and the stack frames and
+# backtrace entries (`Base.InterpreterIP`) that point to them. Their fields are runtime state,
+# not data: they link to method tables, type caches, and the values of globals, and on Julia
+# 1.12 and 1.13 `Core.TypeName.linearcache` holds a `SimpleVector` but is declared
+# `Core.MethodCache` (JuliaLang/julia#62952). Walking them as structs can crash the process or
+# not finish, so they are written as `string(x)`, like `Module`, `Function`, and `Type` values.
+const RuntimeMetadata = Union{Method, Core.MethodInstance, Core.CodeInstance, Core.CodeInfo,
+    Core.MethodTable, Core.MethodMatch, Core.TypeName, Core.TypeMapEntry, Core.TypeMapLevel,
+    GlobalRef, Base.InterpreterIP, Base.StackTraces.StackFrame,
+    # defined only on some supported Julia versions
+    (getfield(Core, name) for name in (:Binding, :BindingPartition, :MethodCache, :DebugInfo) if isdefined(Core, name))...}
+
+const StringLike = Union{Enum, AbstractChar, VersionNumber, Cstring, Cwstring, UUID, Dates.TimeType, Type, Logging.LogLevel, RuntimeMetadata}
 
 # Date, DateTime, and Time serialize as exactly `string(x)`, but through
 # fixed-format printers instead of the Dates format machinery: DateFormat
@@ -571,6 +583,10 @@ are defined in JSON itself, for example:
   * `StructUtils.lower(x::Symbol) = String(x)`
   * `StructUtils.lower(x::Union{Enum, AbstractChar, VersionNumber, Cstring, Cwstring, UUID, Dates.TimeType}) = string(x)`
   * `StructUtils.lower(x::Regex) = x.pattern`
+  * Julia's code and method objects (`Method`, `Core.MethodInstance`, `Core.CodeInstance`, `Core.CodeInfo`,
+    `GlobalRef`, and the method-table, type-name, and binding objects they reference), stack frames, and
+    backtrace entries (`Base.InterpreterIP`) are written as `string(x)`, like `Module`, `Function`, and
+    `Type` values, instead of as objects of their fields.
 
 These allow common Base/stdlib types to be serialized in an expected format.
 
