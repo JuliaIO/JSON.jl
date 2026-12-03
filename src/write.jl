@@ -797,9 +797,12 @@ struct WriteClosure{JS, arraylike, I}
     # whether the parent object omits null or empty members
     omitnull::Bool
     omitempty::Bool
+    # whether the values are the lines of a JSON Lines output, each followed by a newline; `opts`
+    # (the options the values are written with) is then the output's options with `jsonlines=false`
+    jsonlines::Bool
 end
 
-function indent(buf, pos, ind, depth, io, bufsize)
+@inline function indent(buf, pos, ind, depth, io, bufsize)
     if ind > 0
         n = ind * depth + 1
         @checkn n
@@ -868,17 +871,11 @@ for sig in (:((f::WriteClosure{JS, arraylike, I})(key, val) where {JS, arraylike
             pos = _null(buf, pos, io, bufsize)
         else
             track_ref && push!(f.ancestor_stack, val)
-            # if jsonlines, we need to recursively set to false
-            if f.opts.jsonlines
-                opts = WriteOptions(; omit_null=f.opts.omit_null, omit_empty=f.opts.omit_empty, allownan=f.opts.allownan, jsonlines=false, pretty=f.opts.pretty, ninf=f.opts.ninf, inf=f.opts.inf, nan=f.opts.nan, inline_limit=f.opts.inline_limit, float_style=f.opts.float_style, float_precision=f.opts.float_precision, sort_keys=f.opts.sort_keys, bufsize=f.opts.bufsize, style=f.opts.style)
-            else
-                opts = f.opts
-            end
-            pos = json!(buf, pos, val, opts, f.ancestor_stack, io, ind, f.depth, bufsize)
+            pos = json!(buf, pos, val, f.opts, f.ancestor_stack, io, ind, f.depth, bufsize)
             track_ref && pop!(f.ancestor_stack)
         end
         @checkn 1 true
-        @inbounds buf[pos] = f.opts.jsonlines ? UInt8('\n') : UInt8(',')
+        @inbounds buf[pos] = f.jsonlines ? UInt8('\n') : UInt8(',')
         pos += 1
         # store our updated pos
         unsafe_store!(f.pos, pos)
@@ -899,6 +896,8 @@ if hasfield(Method, :recursion_relation)
 end
 
 @noinline throwjsonlines() = throw(ArgumentError("jsonlines only supported for arraylike"))
+
+withoutlines(opts::WriteOptions) = WriteOptions(; omit_null=opts.omit_null, omit_empty=opts.omit_empty, allownan=opts.allownan, jsonlines=false, pretty=opts.pretty, ninf=opts.ninf, inf=opts.inf, nan=opts.nan, inline_limit=opts.inline_limit, float_style=opts.float_style, float_precision=opts.float_precision, sort_keys=opts.sort_keys, bufsize=opts.bufsize, style=opts.style)
 
 # assume x is lowered value
 function json!(buf, pos, x, opts::WriteOptions, ancestor_stack::Union{Nothing, Vector{Any}}=nothing, io::Union{Nothing, IO}=nothing, ind::Int=opts.pretty, depth::Int=0, bufsize::Int=opts.bufsize)
@@ -969,7 +968,10 @@ function json!(buf, pos, x, opts::WriteOptions, ancestor_stack::Union{Nothing, V
             T = typeof(x)
             omitnull = !al && (opts.omit_null === true || (opts.omit_null === nothing && omit_null(opts.style, T)))
             omitempty = !al && (opts.omit_empty === true || (opts.omit_empty === nothing && omit_empty(opts.style, T)))
-            c = WriteClosure{typeof(opts), al, typeof(io)}(buf, Base.unsafe_convert(Ptr{Int}, ref), Base.unsafe_convert(Ptr{Bool}, wroteanyref), local_ind, depth + 1, opts, ancestor_stack, io, bufsize, omitnull, omitempty)
+            # the lines of a JSON Lines output are ordinary JSON values. The closure holds the options
+            # its values are written with, so it never builds them per value.
+            valueopts = opts.jsonlines ? withoutlines(opts) : opts
+            c = WriteClosure{typeof(opts), al, typeof(io)}(buf, Base.unsafe_convert(Ptr{Int}, ref), Base.unsafe_convert(Ptr{Bool}, wroteanyref), local_ind, depth + 1, valueopts, ancestor_stack, io, bufsize, omitnull, omitempty, opts.jsonlines)
             _sort_keys = opts.sort_keys === true || (opts.sort_keys === nothing && !al && _sort_keys_by_default(x))
             if _sort_keys && !al && x isa AbstractDict
                 # each key's text is made once, not per comparison, and kept with its value, so

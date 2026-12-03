@@ -328,6 +328,13 @@ JSON.applyany(::ClosedStyle, f, k, v) = throw(ArgumentError("closed"))
     @test JSON.json([(a=1, b=2), (a=3, b=4)]; jsonlines=true) == "{\"a\":1,\"b\":2}\n{\"a\":3,\"b\":4}\n"
     # jsonlines with empty array
     @test JSON.json([]; jsonlines=true) == "\n"
+    # each line's nested arrays and objects are ordinary JSON: commas between members, brackets
+    lines = Any[[1, [2, 3]], Dict("a" => Any[1, Dict("b" => [])]), (x=[(y=1,), (y=2,)], z=nothing), Any[], "s"]
+    expected = "[1,[2,3]]\n{\"a\":[1,{\"b\":[]}]}\n{\"x\":[{\"y\":1},{\"y\":2}],\"z\":null}\n[]\n\"s\"\n"
+    @test JSON.json(lines; jsonlines=true) == expected
+    @test String(JSON.json(Vector{UInt8}, lines; jsonlines=true)) == expected
+    @test sprint(io -> JSON.json(io, lines; jsonlines=true, bufsize=4)) == expected
+    @test JSON.json(lines; jsonlines=true, omit_null=true) == replace(expected, ",\"z\":null" => "")
     # jsonlines not allowed on objects
     @test_throws ArgumentError JSON.json((a=1, b=2); jsonlines=true)
     # circular reference tracking
