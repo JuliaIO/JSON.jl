@@ -1369,3 +1369,45 @@ end
     @test_throws InexactError JSON.parse("[1e1000000000]", Vector{BigInt})
     @test @allocated(try JSON.parse("1e1000000000", BigInt) catch end) < 1_000_000
 end
+
+@testset "fixed-width typed parses avoid PCRE, BigInt, and BigFloat" begin
+    # Fixed-width float targets return Inf/-Inf on overflow and round oversized integers directly.
+    @test JSON.parse("1e400", Float64) === Inf
+    @test JSON.parse("-1e400", Float64) === -Inf
+    @test JSON.parse("1e400", Float32) === Inf32
+    @test JSON.parse("999999999999999999999999999", Float64) === 1.0e27
+    @test JSON.parse("0e+01234567890123456789", Float64) === 0.0
+    @test JSON.parse("-0e+01234567890123456789", Float64) === -0.0
+
+    # Overflowing integer tokens into <=64-bit signed / <=32-bit unsigned targets throw directly.
+    for T in (Bool, Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64)
+        @test_throws InexactError JSON.parse("9223372036854775808", T)
+        @test_throws InexactError JSON.parse("-9223372036854775809", T)
+    end
+
+    # Type mismatches on default-style fixed scalars still validate syntax and raise MethodError.
+    @test_throws MethodError JSON.parse("123", String)
+    @test_throws MethodError JSON.parse("{}", Int64)
+    @test_throws MethodError JSON.parse("[]", Float64)
+    @test_throws MethodError JSON.parse("{}", String)
+    @test_throws ArgumentError JSON.parse("{\"bad\":", Int64)
+    @test JSON.parse("123", Nothing) === nothing
+    @test JSON.parse("123", Missing) === missing
+
+    # Skipping overflowing or `allownan` numbers validates without converting.
+    @test JSON.parse("{\"skip\":1e400,\"a\":1}", @NamedTuple{a::Int}) == (a = 1,)
+    @test JSON.parse("{\"skip\":NaN,\"a\":2}", @NamedTuple{a::Int}; allownan=true) == (a = 2,)
+    @test_throws ArgumentError JSON.parse("{\"skip\":1.,\"a\":1}", @NamedTuple{a::Int})
+
+    # Verify lowered/typed IR does not pull in PCRE2, BigInt, or BigFloat.
+    ci_inv = only(Base.code_typed(JSON._invalid, (JSON.Error, Vector{UInt8}, Int, String)))[1]
+    @test !any(s -> occursin("PCRE", string(s)) || occursin("Regex", string(s)), ci_inv.code)
+
+    LV = JSON.LazyValue{Vector{UInt8}}
+    has_big(ci) = any(s -> occursin("BigInt", string(s)) || occursin("BigFloat", string(s)), ci.code)
+    @test !has_big(only(Base.code_typed(JSON.skipnumber, (LV,)))[1])
+    @test !has_big(only(Base.code_typed(JSON.parsenumber, (LV, Type{Int64})))[1])
+    if !isdefined(JSON.Parsers, :xparse2)
+        @test !has_big(only(Base.code_typed(JSON.parsenumber, (LV, Type{Float64})))[1])
+    end
+end
