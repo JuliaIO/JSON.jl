@@ -1406,8 +1406,10 @@ end
     LV = JSON.LazyValue{Vector{UInt8}}
     has_big(ci) = any(s -> occursin("BigInt", string(s)) || occursin("BigFloat", string(s)), ci.code)
     @test !has_big(only(Base.code_typed(JSON.skipnumber, (LV,)))[1])
-    @test !has_big(only(Base.code_typed(JSON.parsenumber, (LV, Type{Int64})))[1])
+    # Reflect through calls with a literal type, as real callers specialize: since Julia 1.14,
+    # a `Type{Int64}` argument type leaves `T === Int64` unfolded (JuliaLang/julia#63965).
+    @test !has_big(only(Base.code_typed(x -> JSON.parsenumber(x, Int64), (LV,)))[1])
     if !isdefined(JSON.Parsers, :xparse2)
-        @test !has_big(only(Base.code_typed(JSON.parsenumber, (LV, Type{Float64})))[1])
+        @test !has_big(only(Base.code_typed(x -> JSON.parsenumber(x, Float64), (LV,)))[1])
     end
 end
