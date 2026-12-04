@@ -825,15 +825,20 @@ function StructUtils.lift(style::JSONReadStyle, ::Type{T}, x::LazyValues, tags=(
         end
         return str, pos
     elseif type == JSONTypes.NUMBER
+        direct = style isa _DefaultReadStyle && !haskey(tags, :lift)
+        if direct && (T === String || T === Nothing || T === Missing)
+            pos = skip(x)
+            val, _ = StructUtils.lift(style, T, T === String ? Int64(0) : T(), tags)
+            return val, pos
+        end
         num, pos = parsenumber(x, T)
         # the returns below skip `lift`, so they're only taken when a `lift` tag or the
         # caller's style can't change the value
-        direct = style isa _DefaultReadStyle && !haskey(tags, :lift)
         if isint(num)
             direct && T === Int64 && return num.int, pos
             int, _ = StructUtils.lift(style, T, num.int, tags)
             return int, pos
-        elseif isfloat(num)
+        elseif _isfixednumber(T) || isfloat(num)
             direct && T === Float64 && return num.float, pos
             float, _ = StructUtils.lift(style, T, num.float, tags)
             return float, pos
@@ -859,6 +864,15 @@ function StructUtils.lift(style::JSONReadStyle, ::Type{T}, x::LazyValues, tags=(
         sglt, _ = StructUtils.lift(style, T, T(), tags)
         return sglt, skip(x)
     else
+        # Default-style fixed scalar targets can't lift a JSON object or array, so validate
+        # syntax via `skip` and raise the conversion error without compiling the untyped parser.
+        if style isa _DefaultReadStyle && !haskey(tags, :lift) &&
+            (_isfixednumber(T) || T === String)
+            pos = skip(x)
+            empty_container = type == JSONTypes.OBJECT ? objecttype(style)() : Vector{Any}()
+            val, _ = StructUtils.lift(style, T, empty_container, tags)
+            return val, pos
+        end
         # an object or array materializes like the untyped parse, with this parse's options
         # (with the default ones, that is the untyped path itself)
         plain = style isa JSONReadStyle{DEFAULT_OBJECT_TYPE,Nothing,StructUtils.DefaultStyle,Nothing}
