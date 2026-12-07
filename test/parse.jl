@@ -448,6 +448,24 @@ end
     end
     @test JSON.isvalidjson(" [1] \n")
     @test JSON.isvalidjson("[\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u00e9\\uD834\\uDD1E\"]")
+    # strings are scanned 8 bytes at a time: a closing quote, escape or control character at each
+    # offset of a word and next to the end of the input; String, byte-vector and skipped values
+    for n in 0:17, m in (0, 3, 9)
+        a, b = "a"^n, "é\x7f"^m
+        for (s, x) in ("\"$a$b\"" => "$a$b", "[\"$a\",\"$b$a\"]" => ["$a", "$b$a"], "{\"$a$b\":\"$b\"}" => Dict("$a$b" => b),
+                       "\"$a\\n$b\\\"\"" => "$a\n$b\"", "[\"$b$a\\u00e9\"]" => ["$b$(a)é"])
+            @test JSON.parse(s) == x
+            @test JSON.parse(Vector{UInt8}(s)) == x
+            @test JSON.isvalidjson(s) && JSON.isvalidjson("[$s,1]")
+            @test JSON.lazy("[$s,2]")[2][] == 2
+        end
+        for c in ('\0', '\t', '\n', '\x1f'), s in ("\"$a$c$b\"", "\"$a\\n$b$c\"")
+            @test !JSON.isvalidjson(s)
+            @test_throws ArgumentError JSON.parse(s)
+        end
+        @test !JSON.isvalidjson("\"$a$b") && !JSON.isvalidjson("[\"$a\\\"$b]")
+        @test_throws ArgumentError JSON.parse("\"$a$b")
+    end
     @test_throws ArgumentError JSON.parse("{\"a\":1,\"b\":\"\\x\"}", @NamedTuple{a::Int})
     x = JSON.parse("{}")
     @test isempty(x) && typeof(x) == JSON.Object{String, Any}
