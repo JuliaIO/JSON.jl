@@ -748,6 +748,13 @@ isfloat(x::NumberResult) = x.tag == FLOAT
 isbigint(x::NumberResult) = x.tag == BIGINT
 isbigfloat(x::NumberResult) = x.tag == BIGFLOAT
 
+# Concrete fixed-width numeric targets that never need BigInt/BigFloat promotion.
+@inline _isfixedfloat(::Type{T}) where {T} = T === Float16 || T === Float32 || T === Float64
+@inline _fitsint64(::Type{T}) where {T} =
+    T === Bool || T === Int8 || T === Int16 || T === Int32 || T === Int64 ||
+    T === UInt8 || T === UInt16 || T === UInt32
+@inline _isfixednumber(::Type{T}) where {T} = _isfixedfloat(T) || _fitsint64(T)
+
 # Parsers converts the validated token span; Parsers 2 and 3 have different APIs
 @inline numberbytes(buf::AbstractString) = codeunits(buf)
 @inline numberbytes(buf) = buf
@@ -832,7 +839,7 @@ else
     end
     @inline parsebigint(buf, first, last) = last - first >= LONGINTEGER ?
         parselongint(buf, first, last) : NumberResult(Parsers.parsebigint(numberbytes(buf), first, last)[1])
-    @inline parsefloatas(::Type{T}, buf, first, nextpos, len) where {T<:Union{Float16,Float32}} =
+    @inline parsefloatas(::Type{T}, buf, first, nextpos, len) where {T<:Union{Float16,Float32,Float64}} =
         NumberResult(Float64(Parsers.parsefloat(T, numberbytes(buf), first, nextpos - 1)[1])), nextpos
     @inline parsefloatas(::Type{BigFloat}, buf, first, nextpos, len) =
         NumberResult(Parsers.parse(BigFloat, numberbytes(buf), first, nextpos - 1)), nextpos
@@ -871,6 +878,7 @@ end
     elseif isneg && coefficient == UInt128(typemax(Int64)) + 1
         return NumberResult(typemin(Int64)), nextpos
     end
+    _fitsint64(T) && throw(InexactError(:parse, T, coefficient))
     return NumberResult(isneg ? -BigInt(coefficient) : BigInt(coefficient)), nextpos
 end
 
@@ -1081,11 +1089,12 @@ function parseexactbigint(buf, first, nextpos)
     return NumberResult(quotient), nextpos
 end
 
-# `T` is the type requested for this value (`Number` when materializing untyped);
-# with `allownan=true`, untyped numbers materialize as `Float64`. A fraction or exponent
+# `T` is the requested type (`Any` when materializing untyped).
+# With `allownan=true`, untyped numbers materialize as `Float64`. A fraction or exponent
 # token requested as a fixed-width integer type up to 128 bits, or as a `BigInt`, is
-# converted exactly from the token (`1.0e2` is 100; `1.5` throws `InexactError`)
-@inline function parsenumber(x::LazyValue, ::Type{T}=Any) where {T}
+# converted exactly from the token (`1.0e2` is 100; `1.5` throws `InexactError`).
+# A custom lift can bring an overflowing value back into range before conversion.
+@inline function parsenumber(x::LazyValue, ::Type{T}=Any, direct::Bool=true) where {T}
     buf = getbuf(x)
     startpos::Int = getpos(x)
     len = getlength(buf)
@@ -1122,19 +1131,47 @@ end
     elseif isfloat && T === BigInt
         return parseexactbigint(buf, startpos, nextpos)
     elseif isfloat || (opts.allownan && !(T <: Integer))
-        # in the target's own precision: through Float64, Float32 and Float16 would be
-        # rounded twice and BigFloat would lose digits (a Float32 or Float16 is exact as a Float64)
-        (T === Float32 || T === Float16 || T === BigFloat) && return parsefloatas(T, buf, startpos, nextpos, len)
+        # Preserve target precision even for custom lifts. Going through Float64 would
+        # double-round Float16/32 and lose digits for BigFloat.
+        if T === Float16 || T === Float32 || T === BigFloat || (direct && T === Float64)
+            return parsefloatas(T, buf, startpos, nextpos, len)
+        end
         return parsefloat64(buf, startpos, nextpos, len, opts.allownan)
     end
     overflow || return NumberResult(val), nextpos
+    if direct
+        _isfixedfloat(T) && return parsefloatas(T, buf, startpos, nextpos, len)
+        _fitsint64(T) && throw(InexactError(:parse, T, "out-of-range JSON number"))
+    end
     # promote to BigInt
     return parsebigint(buf, startpos, nextpos - 1), nextpos
 end
 
-# Skipping a number only needs its end. This full conversion is the fallback for
-# `allownan` input and for invalid tokens, which it reports.
-@noinline skipnumber(x::LazyValues) = parsenumber(x)[2]
+# Skipping a number only needs its end. This handles `allownan` spellings and reports invalid
+# tokens without converting to Float64/BigInt/BigFloat.
+@noinline function skipnumber(x::LazyValues)
+    buf = getbuf(x)
+    startpos::Int = getpos(x)
+    len = getlength(buf)
+    opts = getopts(x)
+    if opts.allownan
+        pos = matchspecial(buf, startpos, len, opts.nan)
+        pos != 0 && return pos
+        pos = matchspecial(buf, startpos, len, opts.inf)
+        pos != 0 && return pos
+        pos = matchspecial(buf, startpos, len, opts.ninf)
+        pos != 0 && return pos
+    end
+    nextpos, _, _, _ = scannumber(buf, startpos, len)
+    if nextpos == startpos
+        if opts.allownan
+            res = parsenativespecial(buf, startpos, len)
+            res === nothing || return res[2]
+        end
+        invalid(InvalidNumber, buf, startpos, "number")
+    end
+    return nextpos
+end
 
 # efficiently skip over a JSON value
 # for object/array/string/number, we pass no-op functions
