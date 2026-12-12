@@ -1089,11 +1089,12 @@ function parseexactbigint(buf, first, nextpos)
     return NumberResult(quotient), nextpos
 end
 
-# `T` is the type requested for this value (`Number` when materializing untyped);
-# with `allownan=true`, untyped numbers materialize as `Float64`. A fraction or exponent
+# `T` is the requested type (`Any` when materializing untyped).
+# With `allownan=true`, untyped numbers materialize as `Float64`. A fraction or exponent
 # token requested as a fixed-width integer type up to 128 bits, or as a `BigInt`, is
-# converted exactly from the token (`1.0e2` is 100; `1.5` throws `InexactError`)
-@inline function parsenumber(x::LazyValue, ::Type{T}=Any) where {T}
+# converted exactly from the token (`1.0e2` is 100; `1.5` throws `InexactError`).
+# A custom lift can bring an overflowing value back into range before conversion.
+@inline function parsenumber(x::LazyValue, ::Type{T}=Any, direct::Bool=true) where {T}
     buf = getbuf(x)
     startpos::Int = getpos(x)
     len = getlength(buf)
@@ -1130,15 +1131,18 @@ end
     elseif isfloat && T === BigInt
         return parseexactbigint(buf, startpos, nextpos)
     elseif isfloat || (opts.allownan && !(T <: Integer))
-        # in the target's own precision: through Float64, Float32 and Float16 would be
-        # rounded twice and BigFloat would lose digits (a Float32 or Float16 is exact as a Float64);
-        # fixed-width IEEE float targets also skip BigFloat overflow promotion (Inf/-Inf directly)
-        (_isfixedfloat(T) || T === BigFloat) && return parsefloatas(T, buf, startpos, nextpos, len)
+        # Preserve target precision even for custom lifts. Going through Float64 would
+        # double-round Float16/32 and lose digits for BigFloat.
+        if T === Float16 || T === Float32 || T === BigFloat || (direct && T === Float64)
+            return parsefloatas(T, buf, startpos, nextpos, len)
+        end
         return parsefloat64(buf, startpos, nextpos, len, opts.allownan)
     end
     overflow || return NumberResult(val), nextpos
-    _isfixedfloat(T) && return parsefloatas(T, buf, startpos, nextpos, len)
-    _fitsint64(T) && throw(InexactError(:parse, T, "out-of-range JSON number"))
+    if direct
+        _isfixedfloat(T) && return parsefloatas(T, buf, startpos, nextpos, len)
+        _fitsint64(T) && throw(InexactError(:parse, T, "out-of-range JSON number"))
+    end
     # promote to BigInt
     return parsebigint(buf, startpos, nextpos - 1), nextpos
 end

@@ -1238,6 +1238,12 @@ StructUtils.@tags struct Lifted
     a::Int64 &(json=(lift=x -> 10x,),)
     b::Float64 &(json=(lift=x -> 2x,),)
 end
+StructUtils.@tags struct Measurement
+    elapsed::Float64 &(json=(lift=x -> Float64(x - 10_000_000_000_000_000_000),),)
+    logweight::Float64 &(json=(lift=x -> Float64(log10(x)),),)
+end
+struct PicosecondsToNanoseconds <: JSON.JSONStyle end
+StructUtils.lift(::PicosecondsToNanoseconds, ::Type{Int64}, x::Integer) = (Int64(div(x, 1000)), nothing)
 struct DoubleInts <: JSON.JSONStyle end
 StructUtils.lift(::DoubleInts, ::Type{T}, x::Integer) where {T<:Integer} = (T(2x), nothing)
 struct UnknownKeys <: JSON.JSONStyle
@@ -1258,6 +1264,9 @@ end
     @test JSON.parse("{\"a\":1,\"b\":1.5}", Lifted) == Lifted(10, 3.0)
     @test JSON.parse("1", Int64; style=DoubleInts()) == 2
     @test JSON.parse("[1,2]", Vector{Int64}; style=DoubleInts()) == [2, 4]
+    # Subtract the time origin and take logs before narrowing to Float64.
+    @test JSON.parse("""{"elapsed":10000000000000000001,"logweight":1e400}""", Measurement) == Measurement(1.0, 400.0)
+    @test JSON.parse("10000000000000000000", Int64; style=PicosecondsToNanoseconds()) == 10_000_000_000_000_000
     # a custom style's `unknownfield` gets `String` keys, not pointers into the input
     st = UnknownKeys(Any[])
     JSON.parse("{\"a\":1,\"zz\":2}", OnlyA; style=st)

@@ -831,14 +831,14 @@ function StructUtils.lift(style::JSONReadStyle, ::Type{T}, x::LazyValues, tags=(
             val, _ = StructUtils.lift(style, T, T === String ? Int64(0) : T(), tags)
             return val, pos
         end
-        num, pos = parsenumber(x, T)
+        num, pos = parsenumber(x, T, direct)
         # the returns below skip `lift`, so they're only taken when a `lift` tag or the
         # caller's style can't change the value
         if isint(num)
             direct && T === Int64 && return num.int, pos
             int, _ = StructUtils.lift(style, T, num.int, tags)
             return int, pos
-        elseif _isfixednumber(T) || isfloat(num)
+        elseif (direct && _isfixednumber(T)) || isfloat(num)
             direct && T === Float64 && return num.float, pos
             float, _ = StructUtils.lift(style, T, num.float, tags)
             return float, pos
