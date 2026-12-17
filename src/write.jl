@@ -765,19 +765,23 @@ end
 # ref: https://github.com/JuliaLang/julia/pull/40453
 newlen(n₀) = ceil(Int, n₀ + 4*n₀^(7 / 8) + n₀ / 8)
 
+# Share the flush and resize path across all value types. A trailing comma
+# must stay in the buffer so the writer can replace it with the closing delimiter.
+@noinline function growbuffer!(buf, pos, n, io, bufsize, force_resize)
+    if io !== nothing && length(buf) >= bufsize && pos > 1 && !force_resize
+        write(io, view(buf, 1:pos-1))
+        pos = 1
+    end
+    if pos + n - 1 > length(buf)
+        resize!(buf, max(newlen(pos + n), 2 * length(buf)))
+    end
+    return pos
+end
+
 macro checkn(n, force_resize=false)
     esc(quote
-        if (pos + $n - 1) > length(buf)
-            # If we have an IO object and buffer would exceed bufsize, flush to IO first
-            # unless force_resize is true (used for comma writing to avoid flushing partial JSON)
-            if io !== nothing && length(buf) >= bufsize && pos > 1 && !$force_resize
-                write(io, view(buf, 1:pos-1))
-                pos = 1
-            end
-            # Resize buffer if still needed
-            if (pos + $n - 1) > length(buf)
-                resize!(buf, max(newlen(pos + $n), 2 * length(buf)))
-            end
+        if pos + $n - 1 > length(buf)
+            pos = growbuffer!(buf, pos, $n, io, bufsize, $force_resize)
         end
     end)
 end

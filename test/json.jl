@@ -683,6 +683,20 @@ end
         end
     end
 
+    @testset "Delimiters at the end of a write buffer" begin
+        # The '[' and 'true' exactly fill the buffer. The writer must be
+        # able to replace the trailing comma before flushing to the IO.
+        io = IOBuffer()
+        JSON.json(io, [true]; bufsize=5)
+        @test String(take!(io)) == "[true]"
+
+        rows = [(name="λ", active=true), (name="a\n\"", active=false)]
+        for opts in ((;), (; pretty=2), (; jsonlines=true)), bufsize in 1:16
+            JSON.json(io, rows; opts..., bufsize)
+            @test take!(io) == JSON.json(Vector{UInt8}, rows; opts...)
+        end
+    end
+
     @testset "Edge cases and error conditions" begin
         # Test with minimal buffer size
         simple_data = Dict("key" => "value")
