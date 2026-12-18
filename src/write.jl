@@ -765,19 +765,26 @@ end
 # ref: https://github.com/JuliaLang/julia/pull/40453
 newlen(n₀) = ceil(Int, n₀ + 4*n₀^(7 / 8) + n₀ / 8)
 
-macro checkn(n, force_resize=false)
+# Make room to write `n` bytes at `pos` and return the position to write them at.
+# When writing to an IO and the buffer has reached `bufsize`, the bytes before `pos`
+# are written out first and writing starts over at 1; the buffer grows only if `n`
+# bytes still do not fit. Not inlined, so the writer compiled for each value type
+# holds only the capacity check in `@checkn`.
+@noinline function growbuffer!(buf, pos, n, io, bufsize)
+    if io !== nothing && length(buf) >= bufsize && pos > 1
+        write(io, view(buf, 1:pos-1))
+        pos = 1
+    end
+    if pos + n - 1 > length(buf)
+        resize!(buf, max(newlen(pos + n), 2 * length(buf)))
+    end
+    return pos
+end
+
+macro checkn(n)
     esc(quote
-        if (pos + $n - 1) > length(buf)
-            # If we have an IO object and buffer would exceed bufsize, flush to IO first
-            # unless force_resize is true (used for comma writing to avoid flushing partial JSON)
-            if io !== nothing && length(buf) >= bufsize && pos > 1 && !$force_resize
-                write(io, view(buf, 1:pos-1))
-                pos = 1
-            end
-            # Resize buffer if still needed
-            if (pos + $n - 1) > length(buf)
-                resize!(buf, max(newlen(pos + $n), 2 * length(buf)))
-            end
+        if pos + $n - 1 > length(buf)
+            pos = growbuffer!(buf, pos, $n, io, bufsize)
         end
     end)
 end
@@ -874,7 +881,10 @@ for sig in (:((f::WriteClosure{JS, arraylike, I})(key, val) where {JS, arraylike
             pos = json!(buf, pos, val, f.opts, f.ancestor_stack, io, ind, f.depth, bufsize)
             track_ref && pop!(f.ancestor_stack)
         end
-        @checkn 1 true
+        # The closing delimiter overwrites this separator after the last value. That
+        # needs nothing written in between, so a flush here is safe: it leaves the
+        # separator at the start of the buffer.
+        @checkn 1
         @inbounds buf[pos] = f.jsonlines ? UInt8('\n') : UInt8(',')
         pos += 1
         # store our updated pos
