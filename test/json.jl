@@ -80,6 +80,18 @@ struct FloatRationalStyle <: JSON.JSONStyle end
 JSON.lower(::FloatRationalStyle, x::Rational) = float(x)
 JSON.applyany(::ClosedStyle, f, k, v) = throw(ArgumentError("closed"))
 
+# An IO that records the size of each write the JSON writer hands it.
+struct WriteSizes <: IO
+    bytes::Vector{UInt8}
+    sizes::Vector{Int}
+end
+Base.write(io::WriteSizes, b::UInt8) = (push!(io.bytes, b); push!(io.sizes, 1); 1)
+function Base.unsafe_write(io::WriteSizes, p::Ptr{UInt8}, n::UInt)
+    append!(io.bytes, unsafe_wrap(Array, p, n))
+    push!(io.sizes, Int(n))
+    return Int(n)
+end
+
 @testset "JSON.json" begin
 
 @testset "Basics" begin
@@ -684,8 +696,8 @@ end
     end
 
     @testset "Delimiters at the end of a write buffer" begin
-        # The '[' and 'true' exactly fill the buffer. The writer must be
-        # able to replace the trailing comma before flushing to the IO.
+        # '[' and 'true' exactly fill the buffer, so the buffer is flushed
+        # before the separator after 'true' is written.
         io = IOBuffer()
         JSON.json(io, [true]; bufsize=5)
         @test String(take!(io)) == "[true]"
@@ -694,6 +706,17 @@ end
         for opts in ((;), (; pretty=2), (; jsonlines=true)), bufsize in 1:16
             JSON.json(io, rows; opts..., bufsize)
             @test take!(io) == JSON.json(Vector{UInt8}, rows; opts...)
+        end
+    end
+
+    @testset "Streaming keeps the write buffer near bufsize" begin
+        # Values of irregular length often end exactly at the end of the buffer.
+        values = [isodd(i) ? i : string(i) for i in 1:20_000]
+        for opts in ((;), (; pretty=2), (; jsonlines=true))
+            io = WriteSizes(UInt8[], Int[])
+            JSON.json(io, values; opts..., bufsize=64)
+            @test io.bytes == JSON.json(Vector{UInt8}, values; opts...)
+            @test maximum(io.sizes) <= 2 * 64
         end
     end
 

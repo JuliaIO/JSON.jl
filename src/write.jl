@@ -765,10 +765,13 @@ end
 # ref: https://github.com/JuliaLang/julia/pull/40453
 newlen(n₀) = ceil(Int, n₀ + 4*n₀^(7 / 8) + n₀ / 8)
 
-# Share the flush and resize path across all value types. A trailing comma
-# must stay in the buffer so the writer can replace it with the closing delimiter.
-@noinline function growbuffer!(buf, pos, n, io, bufsize, force_resize)
-    if io !== nothing && length(buf) >= bufsize && pos > 1 && !force_resize
+# Make room to write `n` bytes at `pos` and return the position to write them at.
+# When writing to an IO and the buffer has reached `bufsize`, the bytes before `pos`
+# are written out first and writing starts over at 1; the buffer grows only if `n`
+# bytes still do not fit. Not inlined, so the writer compiled for each value type
+# holds only the capacity check in `@checkn`.
+@noinline function growbuffer!(buf, pos, n, io, bufsize)
+    if io !== nothing && length(buf) >= bufsize && pos > 1
         write(io, view(buf, 1:pos-1))
         pos = 1
     end
@@ -778,10 +781,10 @@ newlen(n₀) = ceil(Int, n₀ + 4*n₀^(7 / 8) + n₀ / 8)
     return pos
 end
 
-macro checkn(n, force_resize=false)
+macro checkn(n)
     esc(quote
         if pos + $n - 1 > length(buf)
-            pos = growbuffer!(buf, pos, $n, io, bufsize, $force_resize)
+            pos = growbuffer!(buf, pos, $n, io, bufsize)
         end
     end)
 end
@@ -878,7 +881,10 @@ for sig in (:((f::WriteClosure{JS, arraylike, I})(key, val) where {JS, arraylike
             pos = json!(buf, pos, val, f.opts, f.ancestor_stack, io, ind, f.depth, bufsize)
             track_ref && pop!(f.ancestor_stack)
         end
-        @checkn 1 true
+        # The closing delimiter overwrites this separator after the last value. That
+        # needs nothing written in between, so a flush here is safe: it leaves the
+        # separator at the start of the buffer.
+        @checkn 1
         @inbounds buf[pos] = f.jsonlines ? UInt8('\n') : UInt8(',')
         pos += 1
         # store our updated pos
