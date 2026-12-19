@@ -989,4 +989,120 @@ end
     @test JSON.json(Dict(m => 1)) == "{$(JSON.json(string(m))):1}"
 end
 
+struct FastIntRow
+    i8::Int8
+    i16::Int16
+    i32::Int32
+    i64::Int64
+    u8::UInt8
+    u16::UInt16
+    u32::UInt32
+    u64::UInt64
+    b::Bool
+    n::Nothing
+    f32::Float32
+    f64::Float64
+end
+
+struct FastMixedRow
+    id::Int64
+    name::String
+    note::Union{Nothing, String}
+    score::Union{Nothing, Float64}
+    rank::Union{Nothing, UInt8}
+    active::Bool
+end
+
+struct FastLoweredRow
+    id::Int
+    label::String
+end
+StructUtils.lower(::JSON.JSONStyle, x::FastLoweredRow) = (id = x.id, lowered = x.label)
+
+struct FastAlternatingLower
+    id::Int
+    wrap::Bool
+end
+StructUtils.lower(::JSON.JSONStyle, x::FastAlternatingLower) = x.wrap ? (wrapped = x.id, extra = "0123456789"^20) : x
+
+@testset "fast struct writer, integer LUT, and json_into!" begin
+    # Integer LUT covers boundaries and every digit-count tier.
+    for T in (Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64)
+        for v in (typemin(T), typemax(T), zero(T), one(T))
+            @test JSON.json(v) == string(v)
+        end
+    end
+    for p in 0:18
+        v = 10^p
+        @test JSON.json(v) == string(v)
+        @test JSON.json(v - 1) == string(v - 1)
+        @test JSON.json(-v) == string(-v)
+        @test JSON.json(-(v - 1)) == string(-(v - 1))
+    end
+    for v in (UInt64(10)^19 - 1, UInt64(10)^19, typemax(UInt64) - 1, typemax(UInt64))
+        @test JSON.json(v) == string(v)
+    end
+
+    # Bounded flat struct and Vector{Struct} match pretty=0 generic formatting.
+    rmin = FastIntRow(typemin(Int8), typemin(Int16), typemin(Int32), typemin(Int64),
+        typemin(UInt8), typemin(UInt16), typemin(UInt32), typemin(UInt64),
+        false, nothing, Float32(-1.25), -3.5)
+    rmax = FastIntRow(typemax(Int8), typemax(Int16), typemax(Int32), typemax(Int64),
+        typemax(UInt8), typemax(UInt16), typemax(UInt32), typemax(UInt64),
+        true, nothing, Float32(0.0), 1.5e20)
+    expected_min = "{\"i8\":-128,\"i16\":-32768,\"i32\":-2147483648,\"i64\":-9223372036854775808,\"u8\":0,\"u16\":0,\"u32\":0,\"u64\":0,\"b\":false,\"n\":null,\"f32\":-1.25,\"f64\":-3.5}"
+    @test JSON.json(rmin) == expected_min
+    @test String(JSON.json(Vector{UInt8}, rmin)) == expected_min
+    @test JSON.json([rmin, rmax]) == "[" * JSON.json(rmin) * "," * JSON.json(rmax) * "]"
+    @test JSON.json(FastIntRow[]) == "[]"
+    @test String(JSON.json(Vector{UInt8}, FastIntRow[])) == "[]"
+
+    # Non-finite floats in fast struct fields still throw ArgumentError unless allownan=true.
+    rnan = FastIntRow(0, 0, 0, 0, 0, 0, 0, 0, false, nothing, Float32(0), NaN)
+    rinf = FastIntRow(0, 0, 0, 0, 0, 0, 0, 0, false, nothing, Inf32, 0.0)
+    @test_throws ArgumentError JSON.json(rnan)
+    @test_throws ArgumentError JSON.json(rinf)
+    @test_throws ArgumentError JSON.json([rmin, rnan])
+    @test occursin("\"f64\":NaN", JSON.json(rnan; allownan=true))
+
+    # Nullable and String fields (including escaping) in fast general path.
+    m1 = FastMixedRow(1, "alice", nothing, nothing, nothing, true)
+    m2 = FastMixedRow(2, "bob \"quote\"\nline", "hello", 9.5, UInt8(7), false)
+    @test JSON.json(m1) == "{\"id\":1,\"name\":\"alice\",\"note\":null,\"score\":null,\"rank\":null,\"active\":true}"
+    @test JSON.json(m2) == "{\"id\":2,\"name\":\"bob \\\"quote\\\"\\nline\",\"note\":\"hello\",\"score\":9.5,\"rank\":7,\"active\":false}"
+    @test JSON.json([m1, m2]) == "[" * JSON.json(m1) * "," * JSON.json(m2) * "]"
+    @test String(JSON.json(Vector{UInt8}, [m1, m2])) == JSON.json([m1, m2])
+
+    # Custom StructUtils.lower is honored on both single structs and Vector elements.
+    lr = FastLoweredRow(42, "ok")
+    @test JSON.json(lr) == "{\"id\":42,\"lowered\":\"ok\"}"
+    @test JSON.json([lr]) == "[{\"id\":42,\"lowered\":\"ok\"}]"
+    alt = [FastAlternatingLower(1, true), FastAlternatingLower(2, false), FastAlternatingLower(3, true)]
+    @test JSON.json(alt) == "[{\"wrapped\":1,\"extra\":\"$("0123456789"^20)\"},{\"id\":2,\"wrap\":false},{\"wrapped\":3,\"extra\":\"$("0123456789"^20)\"}]"
+
+    # Special NamedTuple field names that require JSON escaping.
+    nt_esc = NamedTuple{(Symbol("a\"b"), Symbol("c\nd"))}((1, "x"))
+    @test JSON.json(nt_esc) == "{\"a\\\"b\":1,\"c\\nd\":\"x\"}"
+
+    # json_into! writes directly into a caller-owned buffer, grows as needed, and supports offset/kwargs.
+    buf = Vector{UInt8}(undef, 4)
+    pos = JSON.json_into!(buf, 1, m1)
+    @test String(copy(view(buf, 1:pos-1))) == JSON.json(m1)
+    pos2 = JSON.json_into!(buf, pos, m2)
+    @test String(copy(view(buf, pos:pos2-1))) == JSON.json(m2)
+    # Zero allocations on a pre-sized buffer for fast structs and vectors of structs.
+    bigbuf = Vector{UInt8}(undef, 4096)
+    rows = [m1, m2]
+    JSON.json_into!(bigbuf, 1, m1)
+    JSON.json_into!(bigbuf, 1, rmin)
+    JSON.json_into!(bigbuf, 1, rows)
+    @test (@allocated JSON.json_into!(bigbuf, 1, m1)) == 0
+    @test (@allocated JSON.json_into!(bigbuf, 1, rmin)) == 0
+    @test (@allocated JSON.json_into!(bigbuf, 1, rows)) == 0
+    # Keyword options and bounds checks work on json_into!.
+    p_pretty = JSON.json_into!(bigbuf, 1, (a=1, b=nothing); omit_null=true)
+    @test String(copy(view(bigbuf, 1:p_pretty-1))) == "{\"a\":1}"
+    @test_throws BoundsError JSON.json_into!(bigbuf, 0, m1)
+end
+
 end # @testset "JSON.json"

@@ -27,7 +27,323 @@ sizeguess(x::Union{Float16, Float32, Float64}) = Base.Ryu.neededdigits(typeof(x)
 sizeguess(x::AbstractString) = 2 + sizeof(x)
 sizeguess(::Null) = 4
 sizeguess(::Omit) = 0
+sizeguess(x::AbstractVector{T}) where {T} = _vec_sizeguess(x)
+sizeguess(x::NamedTuple) = _fast_struct_tight_guess(typeof(x))
 sizeguess(_) = 512
+
+# 2-digit lookup table for fast base-10 integer formatting (200 bytes).
+const _DIGIT_PAIRS = Tuple(
+    let d = (i - 1) >> 1
+        isodd(i) ? UInt8('0' + div(d, 10)) : UInt8('0' + rem(d, 10))
+    end for i in 1:200
+)
+
+@inline function _ndigits10_u64(y::UInt64)::Int
+    # Precondition: y >= 10_000
+    if y < UInt64(100_000_000)
+        if y < UInt64(1_000_000)
+            return y < UInt64(100_000) ? 5 : 6
+        else
+            return y < UInt64(10_000_000) ? 7 : 8
+        end
+    elseif y < UInt64(10_000_000_000_000)
+        if y < UInt64(10_000_000_000)
+            return y < UInt64(1_000_000_000) ? 9 : 10
+        elseif y < UInt64(1_000_000_000_000)
+            return y < UInt64(100_000_000_000) ? 11 : 12
+        else
+            return 13
+        end
+    else
+        if y < UInt64(100_000_000_000_000_000)
+            if y < UInt64(1_000_000_000_000_000)
+                return y < UInt64(100_000_000_000_000) ? 14 : 15
+            else
+                return y < UInt64(10_000_000_000_000_000) ? 16 : 17
+            end
+        else
+            if y < UInt64(10_000_000_000_000_000_000)
+                return y < UInt64(1_000_000_000_000_000_000) ? 18 : 19
+            else
+                return 20
+            end
+        end
+    end
+end
+
+@inline function _write_uint_unchecked!(buf::Vector{UInt8}, pos::Int, y::UInt64)::Int
+    if y < UInt64(10)
+        @inbounds buf[pos] = UInt8('0') + (y % UInt8)
+        return pos + 1
+    elseif y < UInt64(100)
+        idx = Int(y) * 2 + 1
+        @inbounds buf[pos] = _DIGIT_PAIRS[idx]
+        @inbounds buf[pos + 1] = _DIGIT_PAIRS[idx + 1]
+        return pos + 2
+    elseif y < UInt64(1000)
+        q = y ÷ UInt64(100)
+        r = y - q * UInt64(100)
+        idx = Int(r) * 2 + 1
+        @inbounds buf[pos] = UInt8('0') + (q % UInt8)
+        @inbounds buf[pos + 1] = _DIGIT_PAIRS[idx]
+        @inbounds buf[pos + 2] = _DIGIT_PAIRS[idx + 1]
+        return pos + 3
+    elseif y < UInt64(10000)
+        q = y ÷ UInt64(100)
+        r = y - q * UInt64(100)
+        iq = Int(q) * 2 + 1
+        ir = Int(r) * 2 + 1
+        @inbounds buf[pos] = _DIGIT_PAIRS[iq]
+        @inbounds buf[pos + 1] = _DIGIT_PAIRS[iq + 1]
+        @inbounds buf[pos + 2] = _DIGIT_PAIRS[ir]
+        @inbounds buf[pos + 3] = _DIGIT_PAIRS[ir + 1]
+        return pos + 4
+    end
+    n = _ndigits10_u64(y)
+    p = pos + n
+    while y >= UInt64(100)
+        q = y ÷ UInt64(100)
+        r = y - q * UInt64(100)
+        y = q
+        idx = Int(r) * 2 + 1
+        p -= 2
+        @inbounds buf[p] = _DIGIT_PAIRS[idx]
+        @inbounds buf[p + 1] = _DIGIT_PAIRS[idx + 1]
+    end
+    if y >= UInt64(10)
+        idx = Int(y) * 2 + 1
+        @inbounds buf[pos] = _DIGIT_PAIRS[idx]
+        @inbounds buf[pos + 1] = _DIGIT_PAIRS[idx + 1]
+    else
+        @inbounds buf[pos] = UInt8('0') + (y % UInt8)
+    end
+    return pos + n
+end
+
+@inline function _write_int_unchecked!(buf::Vector{UInt8}, pos::Int, x::Union{Int8,Int16,Int32,Int64})::Int
+    if x < 0
+        @inbounds buf[pos] = UInt8('-')
+        pos += 1
+        y = UInt64(unsigned(-Int64(x)))
+    else
+        y = UInt64(x)
+    end
+    return _write_uint_unchecked!(buf, pos, y)
+end
+
+@inline function _write_int_unchecked!(buf::Vector{UInt8}, pos::Int, x::Union{UInt8,UInt16,UInt32,UInt64})::Int
+    return _write_uint_unchecked!(buf, pos, UInt64(x))
+end
+
+@inline function _write_bool_unchecked!(buf::Vector{UInt8}, pos::Int, x::Bool)::Int
+    if x
+        @inbounds buf[pos] = UInt8('t')
+        @inbounds buf[pos + 1] = UInt8('r')
+        @inbounds buf[pos + 2] = UInt8('u')
+        @inbounds buf[pos + 3] = UInt8('e')
+        return pos + 4
+    else
+        @inbounds buf[pos] = UInt8('f')
+        @inbounds buf[pos + 1] = UInt8('a')
+        @inbounds buf[pos + 2] = UInt8('l')
+        @inbounds buf[pos + 3] = UInt8('s')
+        @inbounds buf[pos + 4] = UInt8('e')
+        return pos + 5
+    end
+end
+
+@inline function _write_nothing_unchecked!(buf::Vector{UInt8}, pos::Int, ::Nothing)::Int
+    @inbounds buf[pos] = UInt8('n')
+    @inbounds buf[pos + 1] = UInt8('u')
+    @inbounds buf[pos + 2] = UInt8('l')
+    @inbounds buf[pos + 3] = UInt8('l')
+    return pos + 4
+end
+
+@inline function _write_float_unchecked!(buf::Vector{UInt8}, pos::Int, x::Union{Float32,Float64})::Int
+    infcheck(x, false)
+    return Base.Ryu.writeshortest(buf, pos, x)
+end
+
+# Compile-time fast-path classification for flat immutable structs / NamedTuples.
+# Restricted to Core primitive/String/nullable leaf types that carry no custom JSON lowering.
+_is_fast_bounded_base(::Type{T}) where {T} =
+    T === Int64 || T === Int32 || T === Int16 || T === Int8 ||
+    T === UInt64 || T === UInt32 || T === UInt16 || T === UInt8 ||
+    T === Bool || T === Nothing || T === Float64 || T === Float32
+
+function _fast_unwrap_nullable(FT)
+    if FT isa Union
+        a, b = FT.a, FT.b
+        if a === Nothing && !(b isa Union)
+            return true, b
+        elseif b === Nothing && !(a isa Union)
+            return true, a
+        end
+        return false, Any
+    end
+    return false, FT
+end
+
+function _fast_leaf_maxbytes(FT)::Int
+    nullable, base = _fast_unwrap_nullable(FT)
+    base === Int64 && return 20
+    base === UInt64 && return 20
+    base === Int32 && return 11
+    base === UInt32 && return 10
+    base === Int16 && return 6
+    base === UInt16 && return 5
+    base === Int8 && return 4
+    base === UInt8 && return (nullable ? 4 : 3)
+    base === Bool && return 5
+    base === Nothing && return 4
+    base === Float64 && return 32
+    base === Float32 && return 20
+    return -1
+end
+
+function _fast_leaf_tightbytes(FT)::Int
+    _, base = _fast_unwrap_nullable(FT)
+    base === String && return 18
+    base === Bool && return 5
+    base === Nothing && return 4
+    (base === Float64 || base === Float32) && return 20
+    base isa DataType && base <: Integer && return 6
+    return 16
+end
+
+function _json_escape_key_bytes(sym::Symbol)::Vector{UInt8}
+    s = String(sym)
+    out = UInt8[UInt8('"')]
+    for b in codeunits(s)
+        append!(out, ESCAPECHARS[Int(b) + 1])
+    end
+    push!(out, UInt8('"'), UInt8(':'))
+    return out
+end
+
+@generated function _is_fast_fixed_struct(::Type{T}) where {T}
+    if !(isconcretetype(T) && !ismutabletype(T) && isstructtype(T) && fieldcount(T) > 0)
+        return :(false)
+    end
+    if !(T <: NamedTuple) && (T <: Number || T <: AbstractString || T <: AbstractArray || T <: Tuple || T <: Pair || T <: StringLike || T <: JSONText || T <: LazyValue)
+        return :(false)
+    end
+    for i in 1:fieldcount(T)
+        _, base = _fast_unwrap_nullable(fieldtype(T, i))
+        if !(_is_fast_bounded_base(base) || base === String)
+            return :(false)
+        end
+    end
+    return :(true)
+end
+
+@generated function _fast_struct_maxbytes(::Type{T}) where {T}
+    if !(isconcretetype(T) && !ismutabletype(T) && isstructtype(T) && fieldcount(T) > 0)
+        return :(-1)
+    end
+    total = 2 # '{' and '}'
+    for i in 1:fieldcount(T)
+        mb = _fast_leaf_maxbytes(fieldtype(T, i))
+        mb < 0 && return :(-1)
+        kb = length(_json_escape_key_bytes(fieldname(T, i)))
+        total += kb + mb + (i > 1 ? 1 : 0)
+    end
+    return :($total)
+end
+
+@generated function _fast_struct_tight_guess(::Type{T}) where {T}
+    if !(isconcretetype(T) && isstructtype(T) && fieldcount(T) > 0)
+        return :(512)
+    end
+    total = 2
+    for i in 1:fieldcount(T)
+        kb = length(_json_escape_key_bytes(fieldname(T, i)))
+        total += kb + _fast_leaf_tightbytes(fieldtype(T, i)) + (i > 1 ? 1 : 0)
+    end
+    return :($total)
+end
+
+function _vec_sizeguess(x::AbstractVector{T}) where {T}
+    n = length(x)
+    n == 0 && return 2
+    if isconcretetype(T)
+        if T <: Integer
+            return max(16, 2 + n * 7)
+        elseif _is_fast_fixed_struct(T)
+            return max(64, 2 + n * (_fast_struct_tight_guess(T) + 1))
+        end
+    end
+    return max(512, min(n * 32, 65536))
+end
+
+@generated function _write_const_bytes!(buf::Vector{UInt8}, pos::Int, ::Val{B}) where {B}
+    n = length(B)
+    stmts = Expr[]
+    for i in 1:n
+        push!(stmts, :(@inbounds buf[pos + $(i - 1)] = $(B[i])))
+    end
+    push!(stmts, :(return pos + $n))
+    return Expr(:block, :(Base.@_inline_meta), stmts...)
+end
+
+@inline _write_fast_field_unchecked!(buf::Vector{UInt8}, pos::Int, v::Union{Int8,Int16,Int32,Int64,UInt8,UInt16,UInt32,UInt64})::Int =
+    _write_int_unchecked!(buf, pos, v)
+@inline _write_fast_field_unchecked!(buf::Vector{UInt8}, pos::Int, v::Bool)::Int =
+    _write_bool_unchecked!(buf, pos, v)
+@inline _write_fast_field_unchecked!(buf::Vector{UInt8}, pos::Int, v::Nothing)::Int =
+    _write_nothing_unchecked!(buf, pos, v)
+@inline _write_fast_field_unchecked!(buf::Vector{UInt8}, pos::Int, v::Union{Float32,Float64})::Int =
+    _write_float_unchecked!(buf, pos, v)
+
+@generated function _write_fast_struct_bounded!(buf::Vector{UInt8}, pos::Int, x::T) where {T}
+    stmts = Expr[]
+    nf = fieldcount(T)
+    for i in 1:nf
+        prefix = UInt8[]
+        push!(prefix, i == 1 ? UInt8('{') : UInt8(','))
+        append!(prefix, _json_escape_key_bytes(fieldname(T, i)))
+        tup = Tuple(prefix)
+        push!(stmts, :(pos = _write_const_bytes!(buf, pos, Val{$tup}())))
+        push!(stmts, :(pos = _write_fast_field_unchecked!(buf, pos, getfield(x, $i))))
+    end
+    push!(stmts, :(@inbounds buf[pos] = UInt8('}')))
+    push!(stmts, :(return pos + 1))
+    return Expr(:block, :(Base.@_inline_meta), stmts...)
+end
+
+@generated function _write_fast_struct_general!(buf::Vector{UInt8}, pos::Int, x::T, io, bufsize::Int) where {T}
+    stmts = Expr[]
+    nf = fieldcount(T)
+    for i in 1:nf
+        prefix = UInt8[]
+        push!(prefix, i == 1 ? UInt8('{') : UInt8(','))
+        append!(prefix, _json_escape_key_bytes(fieldname(T, i)))
+        tup = Tuple(prefix)
+        plen = length(tup)
+        FT = fieldtype(T, i)
+        nullable, base = _fast_unwrap_nullable(FT)
+        if base === String
+            push!(stmts, :(if pos + $plen - 1 > length(buf); pos = _growbuffer!(buf, pos, $plen, io, bufsize); end))
+            push!(stmts, :(pos = _write_const_bytes!(buf, pos, Val{$tup}())))
+            if nullable
+                push!(stmts, :(let v = getfield(x, $i); pos = v === nothing ? _null(buf, pos, io, bufsize) : _string(buf, pos, v::String, io, bufsize); end))
+            else
+                push!(stmts, :(pos = _string(buf, pos, getfield(x, $i), io, bufsize)))
+            end
+        else
+            mb = _fast_leaf_maxbytes(FT)
+            need = plen + mb
+            push!(stmts, :(if pos + $need - 1 > length(buf); pos = _growbuffer!(buf, pos, $need, io, bufsize); end))
+            push!(stmts, :(pos = _write_const_bytes!(buf, pos, Val{$tup}())))
+            push!(stmts, :(pos = _write_fast_field_unchecked!(buf, pos, getfield(x, $i))))
+        end
+    end
+    push!(stmts, :(if pos > length(buf); pos = _growbuffer!(buf, pos, 1, io, bufsize); end))
+    push!(stmts, :(@inbounds buf[pos] = UInt8('}')))
+    push!(stmts, :(return pos + 1))
+    return Expr(:block, :(Base.@_inline_meta), stmts...)
+end
 
 # Julia's own code, method, type-name, and global-binding objects, and the stack frames and
 # backtrace entries (`Base.InterpreterIP`) that point to them. Their fields are runtime state,
@@ -730,7 +1046,161 @@ else
     stringvec(n) = Vector{UInt8}(undef, n)
 end
 
-function json(x; pretty::Union{Integer,Bool}=false, kw...)
+@noinline function _growbuffer!(buf::Vector{UInt8}, pos::Int, n::Int, io, bufsize::Int)::Int
+    if io !== nothing && length(buf) >= bufsize && pos > 1
+        write(io, view(buf, 1:pos-1))
+        pos = 1
+    end
+    if pos + n - 1 > length(buf)
+        resize!(buf, max(newlen(pos + n), 2 * length(buf)))
+    end
+    return pos
+end
+
+@inline function _can_use_fast_struct(opts::WriteOptions, ::Type{T})::Bool where {T}
+    return opts.pretty == 0 && !opts.jsonlines && opts.style isa JSONWriteStyle &&
+           opts.omit_null !== true && opts.omit_empty !== true &&
+           !omit_null(opts.style, T) && !omit_empty(opts.style, T) &&
+           isempty(StructUtils.fieldtags(opts.style, T)) &&
+           !StructUtils.dictlike(opts.style, T) && !StructUtils.arraylike(opts.style, T) &&
+           (T <: NamedTuple || StructUtils.structlike(opts.style, T))
+end
+
+function _write_fast_vec_structs!(buf::Vector{UInt8}, pos::Int, x::AbstractVector{T}, opts::WriteOptions, io, bufsize::Int)::Int where {T}
+    n = length(x)
+    mb = _fast_struct_maxbytes(T)
+    if mb > 0
+        if pos + 1 > length(buf)
+            pos = _growbuffer!(buf, pos, 2, io, bufsize)
+        end
+        @inbounds buf[pos] = UInt8('[')
+        pos += 1
+        if n > 0
+            need_one = mb + 1
+            if io === nothing && pos <= length(buf) && n <= div(length(buf) - pos + 1, need_one)
+                @inbounds for i in 1:n
+                    ei = StructUtils.lower(opts.style, x[i])
+                    if ei isa T
+                        pos = _write_fast_struct_bounded!(buf, pos, ei)
+                    else
+                        pos = json!(buf, pos, ei, opts, Any[x, ei], io, 0, 1, bufsize)
+                        rem = (n - i) * need_one + 1
+                        if pos + rem - 1 > length(buf)
+                            pos = _growbuffer!(buf, pos, rem, io, bufsize)
+                        end
+                    end
+                    buf[pos] = i < n ? UInt8(',') : UInt8(']')
+                    pos += 1
+                end
+            else
+                @inbounds for i in 1:n
+                    ei = StructUtils.lower(opts.style, x[i])
+                    if ei isa T
+                        if pos + need_one > length(buf)
+                            rem_guess = (n - i + 1) * (_fast_struct_tight_guess(T) + 1) + mb
+                            pos = _growbuffer!(buf, pos, max(need_one, rem_guess), io, bufsize)
+                        end
+                        pos = _write_fast_struct_bounded!(buf, pos, ei)
+                    else
+                        pos = json!(buf, pos, ei, opts, Any[x, ei], io, 0, 1, bufsize)
+                        if pos > length(buf)
+                            pos = _growbuffer!(buf, pos, 1, io, bufsize)
+                        end
+                    end
+                    buf[pos] = i < n ? UInt8(',') : UInt8(']')
+                    pos += 1
+                end
+            end
+        else
+            @inbounds buf[pos] = UInt8(']')
+            pos += 1
+        end
+        return pos
+    else
+        if pos > length(buf)
+            pos = _growbuffer!(buf, pos, 1, io, bufsize)
+        end
+        @inbounds buf[pos] = UInt8('[')
+        pos += 1
+        @inbounds for i in 1:n
+            if i > 1
+                if pos > length(buf)
+                    pos = _growbuffer!(buf, pos, 1, io, bufsize)
+                end
+                buf[pos] = UInt8(',')
+                pos += 1
+            end
+            ei = StructUtils.lower(opts.style, x[i])
+            if ei isa T
+                pos = _write_fast_struct_general!(buf, pos, ei, io, bufsize)
+            else
+                pos = json!(buf, pos, ei, opts, Any[x, ei], io, 0, 1, bufsize)
+            end
+        end
+        if pos > length(buf)
+            pos = _growbuffer!(buf, pos, 1, io, bufsize)
+        end
+        @inbounds buf[pos] = UInt8(']')
+        return pos + 1
+    end
+end
+
+"""
+    JSON.json_into!(buf::Vector{UInt8}, pos::Int, x; pretty=false, kw...) -> Int
+
+Serialize `x` directly into `buf` starting at 1-based byte index `pos`, resizing
+`buf` if needed, and return the next free 1-based byte index. Avoids allocating an
+intermediate `String` when writing into reusable response or framing buffers.
+"""
+function json_into!(buf::Vector{UInt8}, pos::Int, x::T; pretty::Union{Integer,Bool}=false, kw...)::Int where {T}
+    pos < 1 && throw(BoundsError(buf, pos))
+    if isempty(kw) && (pretty === false || pretty === 0)
+        opts = WriteOptions()
+        y = StructUtils.lower(opts.style, x)
+        Y = typeof(y)
+        if _is_fast_fixed_struct(Y) && _can_use_fast_struct(opts, Y)
+            mb = _fast_struct_maxbytes(Y)
+            if mb > 0
+                if pos + mb - 1 > length(buf)
+                    pos = _growbuffer!(buf, pos, mb, nothing, opts.bufsize)
+                end
+                return _write_fast_struct_bounded!(buf, pos, y)
+            end
+            return _write_fast_struct_general!(buf, pos, y, nothing, opts.bufsize)
+        elseif y isa AbstractVector && Base.IndexStyle(y) === IndexLinear() && StructUtils.arraylike(opts.style, y) && !StructUtils.dictlike(opts.style, y) && _is_fast_fixed_struct(eltype(y)) && _can_use_fast_struct(opts, eltype(y))
+            return _write_fast_vec_structs!(buf, pos, y, opts, nothing, opts.bufsize)
+        end
+        return json!(buf, pos, y, opts, Any[y], nothing)
+    end
+    opts = writeoptions(pretty, kw)
+    y = StructUtils.lower(opts.style, x)
+    return json!(buf, pos, y, opts, Any[y], nothing)
+end
+
+function json(x::T; pretty::Union{Integer,Bool}=false, kw...) where {T}
+    if isempty(kw) && (pretty === false || pretty === 0)
+        opts = WriteOptions()
+        y = StructUtils.lower(opts.style, x)
+        Y = typeof(y)
+        if _is_fast_fixed_struct(Y) && _can_use_fast_struct(opts, Y)
+            mb = _fast_struct_maxbytes(Y)
+            if mb > 0
+                buf = stringvec(mb)
+                pos = _write_fast_struct_bounded!(buf, 1, y)
+                return String(resize!(buf, pos - 1))
+            end
+            buf = stringvec(_fast_struct_tight_guess(Y))
+            pos = _write_fast_struct_general!(buf, 1, y, nothing, opts.bufsize)
+            return String(resize!(buf, pos - 1))
+        elseif y isa AbstractVector && Base.IndexStyle(y) === IndexLinear() && StructUtils.arraylike(opts.style, y) && !StructUtils.dictlike(opts.style, y) && _is_fast_fixed_struct(eltype(y)) && _can_use_fast_struct(opts, eltype(y))
+            buf = stringvec(_vec_sizeguess(y))
+            pos = _write_fast_vec_structs!(buf, 1, y, opts, nothing, opts.bufsize)
+            return String(resize!(buf, pos - 1))
+        end
+        buf = stringvec(sizeguess(y))
+        pos = json!(buf, 1, y, opts, Any[y], nothing)
+        return String(resize!(buf, pos - 1))
+    end
     opts = writeoptions(pretty, kw)
     y = StructUtils.lower(opts.style, x)
     buf = stringvec(sizeguess(y))
@@ -738,7 +1208,30 @@ function json(x; pretty::Union{Integer,Bool}=false, kw...)
     return String(resize!(buf, pos - 1))
 end
 
-function json(::Type{Vector{UInt8}}, x; pretty::Union{Integer,Bool}=false, kw...)
+function json(::Type{Vector{UInt8}}, x::T; pretty::Union{Integer,Bool}=false, kw...) where {T}
+    if isempty(kw) && (pretty === false || pretty === 0)
+        opts = WriteOptions()
+        y = StructUtils.lower(opts.style, x)
+        Y = typeof(y)
+        if _is_fast_fixed_struct(Y) && _can_use_fast_struct(opts, Y)
+            mb = _fast_struct_maxbytes(Y)
+            if mb > 0
+                buf = Vector{UInt8}(undef, mb)
+                pos = _write_fast_struct_bounded!(buf, 1, y)
+                return resize!(buf, pos - 1)
+            end
+            buf = Vector{UInt8}(undef, _fast_struct_tight_guess(Y))
+            pos = _write_fast_struct_general!(buf, 1, y, nothing, opts.bufsize)
+            return resize!(buf, pos - 1)
+        elseif y isa AbstractVector && Base.IndexStyle(y) === IndexLinear() && StructUtils.arraylike(opts.style, y) && !StructUtils.dictlike(opts.style, y) && _is_fast_fixed_struct(eltype(y)) && _can_use_fast_struct(opts, eltype(y))
+            buf = Vector{UInt8}(undef, _vec_sizeguess(y))
+            pos = _write_fast_vec_structs!(buf, 1, y, opts, nothing, opts.bufsize)
+            return resize!(buf, pos - 1)
+        end
+        buf = Vector{UInt8}(undef, sizeguess(y))
+        pos = json!(buf, 1, y, opts, Any[y], nothing)
+        return resize!(buf, pos - 1)
+    end
     opts = writeoptions(pretty, kw)
     y = StructUtils.lower(opts.style, x)
     buf = Vector{UInt8}(undef, sizeguess(y))
@@ -1072,6 +1565,9 @@ function _number(buf, pos, x::Number, opts::WriteOptions, io, bufsize)
     if x isa BigInt
         # GMP's conversion is subquadratic; the digit loop below is quadratic for a BigInt
         return _numbertext(buf, pos, string(x), io, bufsize)
+    elseif x isa Union{Int8,Int16,Int32,Int64,UInt8,UInt16,UInt32,UInt64}
+        @checkn 21
+        return _write_int_unchecked!(buf, pos, x)
     elseif x isa Integer
         y, neg = split_sign(x)
         n = i = ndigits(y, base=10, pad=1)
