@@ -16,7 +16,7 @@ export JSONText, StructUtils, @noarg, @kwarg, @defaults, @tags, @choosetype, @no
         :parse, :parse!, :parsefile, :parsefile!,
         :lazy, :lazyfile, :LazyValue,
         :isvalidjson, :DuplicateKeyError, :ParseError,
-        :json, :print,
+        :json, :json_into!, :print,
         :lower, :lift,
         :omit_null, :omit_empty,
         :Object, :Null, :Omit, :JSONStyle,

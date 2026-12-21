@@ -153,6 +153,13 @@ end
     shell::Union{Nothing, Dict} = nothing
 end
 
+
+# Keep the System and Q cases next to their types. Compiling them after
+# the other typed parses can trigger quadratic work in Julia 1.13.5 during
+# inference (JuliaLang/julia#65055).
+@testset "abstract Real field" begin
+    @test JSON.parse("""{"duration": 3600.0}""", System) == System(duration=3600.0)
+end
 StructUtils.@defaults struct L
     id::Int
     first_name::String &(json=(name=:firstName,),)
@@ -237,6 +244,12 @@ end
 @tags struct Q
     id::Int
     any::Any &(choosetype=x -> x.type[] == "int" ? @NamedTuple{type::String, value::Int} : x.type[] == "float" ? @NamedTuple{type::String, value::Float64} : @NamedTuple{type::String, value::String},)
+end
+
+@testset "choosetype tag on an Any field" begin
+    @test JSON.parse("{\"id\":1,\"any\":{\"type\":\"int\",\"value\":10}}", Q) == Q(1, (type="int", value=10))
+    @test JSON.parse("{\"id\":1,\"any\":{\"type\":\"float\",\"value\":3.14}}", Q) == Q(1, (type="float", value=3.14))
+    @test JSON.parse("{\"id\":1,\"any\":{\"type\":\"string\",\"value\":\"hi\"}}", Q) == Q(1, (type="string", value="hi"))
 end
 
 # https://github.com/JuliaIO/JSON.jl/issues/453 - custom JSONStyle dictlike dispatch
@@ -864,8 +877,6 @@ end
         @test JSON.parse("""{"id": null, "name": null, "rate": 3.14}""", J) == J(nothing, nothing, 3.14)
         # test K
         @test JSON.parse("""{"id": 1, "value": null}""", K) == K(1, missing)
-        # Real
-        @test JSON.parse("""{"duration": 3600.0}""", System) == System(duration=3600.0)
         # struct + jsonlines
         for raw in [
             """
@@ -1076,10 +1087,6 @@ end
         @test JSON.parse(json, Base.RefValue{Int}; style=RefValueStyle())[] == 1
     end
     @test isequal(JSON.parse("{\"num\": 1,\"den\":null}", @NamedTuple{num::Int, den::Union{Int, Missing}}; null=missing, style=StructUtils.DefaultStyle()), (num=1, den=missing))
-    # choosetype field tag on Any struct field
-    @test JSON.parse("{\"id\":1,\"any\":{\"type\":\"int\",\"value\":10}}", Q) == Q(1, (type="int", value=10))
-    @test JSON.parse("{\"id\":1,\"any\":{\"type\":\"float\",\"value\":3.14}}", Q) == Q(1, (type="float", value=3.14))
-    @test JSON.parse("{\"id\":1,\"any\":{\"type\":\"string\",\"value\":\"hi\"}}", Q) == Q(1, (type="string", value="hi"))
     # extra tests for tuples since we have a custom implementation
     @test JSON.parse("[1,2,3]", Tuple{Int, Int, Int}) == (1, 2, 3)
     @test JSON.parse("[1,2,3, 4]", Tuple{Int, Int, Int}) == (1, 2, 3)

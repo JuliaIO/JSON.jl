@@ -1,4 +1,7 @@
-struct JSONWriteStyle <: JSONStyle end
+# The default writer carries the record type only while visiting a small,
+# flat record, so literal field names can reuse their string representation.
+struct JSONWriteStyle{T} <: JSONStyle end
+JSONWriteStyle() = JSONWriteStyle{Nothing}()
 
 """
     JSON.Null()
@@ -27,7 +30,16 @@ sizeguess(x::Union{Float16, Float32, Float64}) = Base.Ryu.neededdigits(typeof(x)
 sizeguess(x::AbstractString) = 2 + sizeof(x)
 sizeguess(::Null) = 4
 sizeguess(::Omit) = 0
-sizeguess(_) = 512
+function sizeguess(x::Vector{T}) where {T}
+    isempty(x) && return 2
+    n = T <: SmallInteger ? 6 : _flat_size(T)
+    n == 0 && return 512
+    return 2 + min(length(x), 65536 ÷ (n + 1)) * (n + 1)
+end
+function sizeguess(x)
+    n = _flat_size(typeof(x))
+    return n == 0 ? 512 : n
+end
 
 # Julia's own code, method, type-name, and global-binding objects, and the stack frames and
 # backtrace entries (`Base.InterpreterIP`) that point to them. Their fields are runtime state,
@@ -734,7 +746,7 @@ function json(x; pretty::Union{Integer,Bool}=false, kw...)
     opts = writeoptions(pretty, kw)
     y = StructUtils.lower(opts.style, x)
     buf = stringvec(sizeguess(y))
-    pos = json!(buf, 1, y, opts, Any[y], nothing)
+    pos = _write_buffer!(buf, 1, y, opts, isempty(kw) && iszero(pretty))
     return String(resize!(buf, pos - 1))
 end
 
@@ -742,7 +754,7 @@ function json(::Type{Vector{UInt8}}, x; pretty::Union{Integer,Bool}=false, kw...
     opts = writeoptions(pretty, kw)
     y = StructUtils.lower(opts.style, x)
     buf = Vector{UInt8}(undef, sizeguess(y))
-    pos = json!(buf, 1, y, opts, Any[y], nothing)
+    pos = _write_buffer!(buf, 1, y, opts, isempty(kw) && iszero(pretty))
     resize!(buf, pos - 1)
     return buf
 end
@@ -780,6 +792,151 @@ macro checkn(n, force_resize=false)
             end
         end
     end)
+end
+
+# A flat object has no mutable descendants to track for circular references.
+# Limit specialization to short records. The estimate affects allocation only,
+# never the bounds checks in the writers.
+const SmallInteger = Union{Int8,Int16,Int32,Int64,UInt8,UInt16,UInt32,UInt64}
+const FlatLeaf = Union{SmallInteger,Bool,Nothing,String,Float32,Float64}
+
+function _is_flat_type(T)
+    return isconcretetype(T) && !ismutabletype(T) && isstructtype(T) &&
+        !(T <: Union{Number,AbstractString,AbstractArray,Tuple,Pair,StringLike,JSONText,LazyValue}) &&
+        1 <= fieldcount(T) <= 32 && all(t -> t <: FlatLeaf, fieldtypes(T))
+end
+
+@generated function _flat_size(::Type{T}) where {T}
+    _is_flat_type(T) || return 0
+    n = 1
+    for i in 1:fieldcount(T)
+        t = fieldtype(T, i)
+        n += sizeof(String(fieldname(T, i))) + 4 + (t <: Union{SmallInteger,Bool,Nothing} ? 6 : 20)
+    end
+    return n
+end
+
+@inline function _plain_record(style::JSONWriteStyle, T)
+    return _flat_size(T) > 0 && StructUtils.structlike(style, T) &&
+           !StructUtils.dictlike(style, T) && !StructUtils.arraylike(style, T) &&
+           !omit_null(style, T) && !omit_empty(style, T) && isempty(StructUtils.fieldtags(style, T))
+end
+
+# Keep lowerkey's string result visible to custom visitors as well as the
+# writer. A dynamic key, including a renamed field, uses the ordinary conversion.
+@generated function StructUtils.lowerkey(::JSONWriteStyle{T}, key::Symbol) where {T}
+    expr = :(String(key))
+    if _is_flat_type(T)
+        for name in reverse(fieldnames(T))
+            expr = :(key === $(QuoteNode(name)) ? $(String(name)) : $expr)
+        end
+    end
+    return expr
+end
+
+# Let StructUtils visit fields so custom keys, lowering, defaults and
+# uninitialized fields behave the same as for the general writer.
+struct FlatFields{T,P}
+    buf::Vector{UInt8}
+    pos::Ptr{Int}
+    start::Int
+    parent::P
+end
+
+@inline function (f::FlatFields{T})(key, value) where {T}
+    value isa Omit && return nothing
+    buf, pos = f.buf, unsafe_load(f.pos)
+    io, bufsize = nothing, 0
+    @checkn 1
+    buf[pos] = pos == f.start ? UInt8('{') : UInt8(',')
+    pos = _string(buf, pos + 1, checkkey(key), io, bufsize)
+    @checkn 1
+    buf[pos] = UInt8(':')
+    pos += 1
+    if value === f.parent && ismutabletype(typeof(value))
+        pos = _null(buf, pos, io, bufsize)
+    elseif value isa Union{Float32,Float64}
+        # Shortest decimal output needs at most 17 significant digits, a
+        # sign, a decimal point, and an exponent or leading zeroes.
+        infcheck(value, false)
+        @checkn 32
+        pos = Base.Ryu.writeshortest(buf, pos, value)
+    elseif value isa FlatLeaf
+        pos = json!(buf, pos, value, WriteOptions(), nothing)
+    else
+        # A custom visitor or lower method can introduce a nested container.
+        pos = json!(buf, pos, value, WriteOptions(), Any[f.parent, value])
+    end
+    unsafe_store!(f.pos, pos)
+    return nothing
+end
+
+@inline function (f::FlatFields{Vector{T}})(_, row) where {T}
+    row isa Omit && return nothing
+    buf, pos = f.buf, unsafe_load(f.pos)
+    io, bufsize = nothing, 0
+    @checkn 1
+    buf[pos] = pos == f.start ? UInt8('[') : UInt8(',')
+    pos += 1
+    if row isa T
+        pos = _flat_write!(buf, pos, row, f.parent)
+    elseif row === nothing || row === f.parent
+        pos = _null(buf, pos, io, bufsize)
+    else
+        pos = json!(buf, pos, row, WriteOptions(), Any[f.parent, row])
+    end
+    unsafe_store!(f.pos, pos)
+    return nothing
+end
+
+@inline function _flat_write!(buf, pos, x, parent)
+    io, bufsize = nothing, 0
+    ref = Ref(pos)
+    GC.@preserve ref begin
+        f = FlatFields{typeof(x),typeof(parent)}(buf, Base.unsafe_convert(Ptr{Int}, ref), pos, parent)
+        style = x isa Vector ? JSONWriteStyle() : JSONWriteStyle{typeof(x)}()
+        StructUtils.applyeach(style, f, x)
+    end
+    if ref[] == pos
+        @checkn 1
+        buf[pos] = x isa Vector ? UInt8('[') : UInt8('{')
+        pos += 1
+    else
+        pos = ref[]
+    end
+    @checkn 1
+    buf[pos] = x isa Vector ? UInt8(']') : UInt8('}')
+    return pos + 1
+end
+
+@inline function _write_buffer!(buf, pos, y, opts, compact)
+    if compact && opts.style isa JSONWriteStyle
+        if _plain_record(opts.style, typeof(y)) ||
+           (y isa Vector && _plain_record(opts.style, eltype(y)) &&
+            StructUtils.arraylike(opts.style, y) && !StructUtils.dictlike(opts.style, y))
+            return _flat_write!(buf, pos, y, y)
+        end
+    end
+    return json!(buf, pos, y, opts, Any[y])
+end
+
+"""
+    JSON.json_into!(buf::Vector{UInt8}, pos::Int, x; pretty=false, kw...) -> Int
+
+Write JSON starting at byte `pos` in a reusable buffer, growing it when needed.
+Return the index just past the last byte written. Only `buf[pos:nextpos-1]`
+belongs to this value. The remaining capacity is available for further writes.
+
+`pos` must be in `1:length(buf)+1`. The input must not share storage with
+`buf`. If serialization fails, the output may be incomplete. Options are the
+same as for [`JSON.json`](@ref).
+"""
+function json_into!(buf::Vector{UInt8}, pos::Int, x; pretty::Union{Integer,Bool}=false, kw...)::Int
+    1 <= pos <= length(buf) + 1 || throw(BoundsError(buf, pos))
+    opts = writeoptions(pretty, kw)
+    y = StructUtils.lower(opts.style, x)
+    y === buf && throw(ArgumentError("the input cannot be the output buffer"))
+    return _write_buffer!(buf, pos, y, opts, isempty(kw) && iszero(pretty))
 end
 
 # The parent's type is not a parameter, so all objects (and all arrays) written with the same
@@ -1068,10 +1225,36 @@ split_sign(n::Unsigned) = n, false
 # `Float64(x)` prints the same NaN or Inf, and keeps BigFloat formatting out of `juliac --trim` builds
 @noinline infcheck(x, allownan) = isfinite(x) || allownan || throw(ArgumentError("$(Float64(x)) not allowed to be written in JSON spec; pass `allownan=true` to allow anyway"))
 
+# Write two decimal digits per division, including for typemin(Int64).
+const _DIGIT_PAIRS = ntuple(i -> UInt8('0') + UInt8(isodd(i) ? (i - 1) ÷ 20 : ((i - 1) ÷ 2) % 10), 200)
+
+@inline function _small_integer!(buf, pos, x::SmallInteger, io, bufsize)
+    magnitude, neg = split_sign(x)
+    y = UInt64(magnitude)
+    n = ndigits(y) + neg
+    @checkn n
+    neg && (@inbounds buf[pos] = UInt8('-'))
+    i = pos + n
+    while y >= 100
+        y, pair = divrem(y, UInt64(100))
+        i -= 2
+        j = Int(pair) * 2 + 1
+        @inbounds buf[i] = _DIGIT_PAIRS[j]
+        @inbounds buf[i + 1] = _DIGIT_PAIRS[j + 1]
+    end
+    if y >= 10
+        @inbounds buf[i - 2] = _DIGIT_PAIRS[Int(y) * 2 + 1]
+    end
+    @inbounds buf[i - 1] = _DIGIT_PAIRS[Int(y) * 2 + 2]
+    return pos + n
+end
+
 function _number(buf, pos, x::Number, opts::WriteOptions, io, bufsize)
     if x isa BigInt
         # GMP's conversion is subquadratic; the digit loop below is quadratic for a BigInt
         return _numbertext(buf, pos, string(x), io, bufsize)
+    elseif x isa SmallInteger
+        return _small_integer!(buf, pos, x, io, bufsize)
     elseif x isa Integer
         y, neg = split_sign(x)
         n = i = ndigits(y, base=10, pad=1)
