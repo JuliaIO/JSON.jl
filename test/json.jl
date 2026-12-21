@@ -1,5 +1,13 @@
 using JSON, Test, Logging
 
+struct ParentRow
+    id::Int
+end
+const PARENT_ROWS = [ParentRow(1)]
+function StructUtils.applyeach(::JSON.JSONStyle, f, ::ParentRow)
+    f("parent", PARENT_ROWS)
+end
+
 mutable struct CircularRef
     id::Int
     self::Union{Nothing, CircularRef}
@@ -912,8 +920,8 @@ end
     end
     # the closure's call has one method, so writing a value of unknown type infers as `nothing`
     # and no element's result is checked for an `EarlyReturn` at run time
-    WC = JSON.WriteClosure{JSON.WriteOptions{JSON.JSONWriteStyle}, true, Nothing}
-    @test Base.return_types(JSON.applyany, (JSON.JSONWriteStyle, WC, Int, Any)) == [Nothing]
+    WC = JSON.WriteClosure{JSON.WriteOptions{typeof(JSON.JSONWriteStyle())}, true, Nothing}
+    @test Base.return_types(JSON.applyany, (typeof(JSON.JSONWriteStyle()), WC, Int, Any)) == [Nothing]
 end
 
 @testset "LazyValue is written as its materialized value" begin
@@ -1033,9 +1041,10 @@ end
 struct CustomFields
     value::Int
 end
-function StructUtils.applyeach(::JSON.JSONStyle, f, x::CustomFields)
+function StructUtils.applyeach(st::JSON.JSONStyle, f, x::CustomFields)
     f("skipped", JSON.Omit())
     x.value > 0 && f("line\nkey", [x.value])
+    x.value > 0 && f(uppercase(StructUtils.lowerkey(st, :value)), x.value)
     return nothing
 end
 
@@ -1133,6 +1142,10 @@ StructUtils.lower(::JSON.JSONStyle, x::SkipRow) = x.id < 0 ? JSON.Omit() : x
     skipped = SkipRow.([-1, 1, -2, 2, -3])
     @test JSON.json(skipped) == "[{\"id\":1},{\"id\":2}]"
     @test JSON.json(CustomFields(0)) == "{}"
+    @test JSON.json(CustomFields(1)) == "{\"line\\nkey\":[1],\"VALUE\":1}"
+    @test StructUtils.lowerkey(JSON.JSONWriteStyle(), :id) === "id"
+    @test JSON.json(Dict(:id => 1)) == "{\"id\":1}"
+    @test JSON.json(PARENT_ROWS) == "[{\"parent\":null}]"
     @test JSON.json(PartialRecord()) == "{\"name\":null}"
     for x in (partial, PartialRecord(), CustomFields(1), skipped, alt, rmax,
               Union{}[], [m1, m2], [rmin, rmax], view(rows, 1:2), nt_esc)

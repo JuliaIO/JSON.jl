@@ -1,4 +1,7 @@
-struct JSONWriteStyle <: JSONStyle end
+# The default writer carries the record type only while visiting a small,
+# flat record, so literal field names can reuse their string representation.
+struct JSONWriteStyle{T} <: JSONStyle end
+JSONWriteStyle() = JSONWriteStyle{Nothing}()
 
 """
     JSON.Null()
@@ -797,12 +800,14 @@ end
 const SmallInteger = Union{Int8,Int16,Int32,Int64,UInt8,UInt16,UInt32,UInt64}
 const FlatLeaf = Union{SmallInteger,Bool,Nothing,String,Float32,Float64}
 
+function _is_flat_type(T)
+    return isconcretetype(T) && !ismutabletype(T) && isstructtype(T) &&
+        !(T <: Union{Number,AbstractString,AbstractArray,Tuple,Pair,StringLike,JSONText,LazyValue}) &&
+        1 <= fieldcount(T) <= 32 && all(t -> t <: FlatLeaf, fieldtypes(T))
+end
+
 @generated function _flat_size(::Type{T}) where {T}
-    if !isconcretetype(T) || ismutabletype(T) || !isstructtype(T) ||
-       T <: Union{Number,AbstractString,AbstractArray,Tuple,Pair,StringLike,JSONText,LazyValue} ||
-       !(1 <= fieldcount(T) <= 32) || !all(t -> t <: FlatLeaf, fieldtypes(T))
-        return 0
-    end
+    _is_flat_type(T) || return 0
     n = 1
     for i in 1:fieldcount(T)
         t = fieldtype(T, i)
@@ -817,18 +822,14 @@ end
            !omit_null(style, T) && !omit_empty(style, T) && isempty(StructUtils.fieldtags(style, T))
 end
 
-# StructUtils supplies field names as literal symbols. Delay conversion on the
-# default write path so the compiler can reuse their strings across rows.
-struct FieldKey
-    name::Symbol
-end
-StructUtils.lowerkey(::JSONWriteStyle, sym::Symbol) = FieldKey(sym)
-checkkey(k::FieldKey) = String(k.name)
-_field_name(T, key) = checkkey(key)
-@generated function _field_name(::Type{T}, key::FieldKey) where {T}
-    expr = :(checkkey(key))
-    for name in reverse(fieldnames(T))
-        expr = :(key.name === $(QuoteNode(name)) ? $(String(name)) : $expr)
+# Keep lowerkey's string result visible to custom visitors as well as the
+# writer. A dynamic key, including a renamed field, uses the ordinary conversion.
+@generated function StructUtils.lowerkey(::JSONWriteStyle{T}, key::Symbol) where {T}
+    expr = :(String(key))
+    if _is_flat_type(T)
+        for name in reverse(fieldnames(T))
+            expr = :(key === $(QuoteNode(name)) ? $(String(name)) : $expr)
+        end
     end
     return expr
 end
@@ -848,7 +849,7 @@ end
     io, bufsize = nothing, 0
     @checkn 1
     buf[pos] = pos == f.start ? UInt8('{') : UInt8(',')
-    pos = _string(buf, pos + 1, _field_name(T, key), io, bufsize)
+    pos = _string(buf, pos + 1, checkkey(key), io, bufsize)
     @checkn 1
     buf[pos] = UInt8(':')
     pos += 1
@@ -893,7 +894,8 @@ end
     ref = Ref(pos)
     GC.@preserve ref begin
         f = FlatFields{typeof(x),typeof(parent)}(buf, Base.unsafe_convert(Ptr{Int}, ref), pos, parent)
-        StructUtils.applyeach(JSONWriteStyle(), f, x)
+        style = x isa Vector ? JSONWriteStyle() : JSONWriteStyle{typeof(x)}()
+        StructUtils.applyeach(style, f, x)
     end
     if ref[] == pos
         @checkn 1
@@ -909,10 +911,9 @@ end
 
 @inline function _write_buffer!(buf, pos, y, opts, compact)
     if compact && opts.style isa JSONWriteStyle
-        if _plain_record(opts.style, typeof(y))
-            return _flat_write!(buf, pos, y, y)
-        elseif y isa Vector && _plain_record(opts.style, eltype(y)) &&
-               StructUtils.arraylike(opts.style, y) && !StructUtils.dictlike(opts.style, y)
+        if _plain_record(opts.style, typeof(y)) ||
+           (y isa Vector && _plain_record(opts.style, eltype(y)) &&
+            StructUtils.arraylike(opts.style, y) && !StructUtils.dictlike(opts.style, y))
             return _flat_write!(buf, pos, y, y)
         end
     end
