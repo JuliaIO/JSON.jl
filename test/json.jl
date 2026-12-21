@@ -1071,6 +1071,19 @@ StructUtils.lower(::JSON.JSONStyle, x::SkipRow) = x.id < 0 ? JSON.Omit() : x
         @test JSON.json(v) == string(v)
     end
 
+    # Wider integers use the general writer and can outgrow the initial buffer.
+    for v in (typemin(Int128), typemax(Int128), typemax(UInt128))
+        expected = string(v)
+        @test JSON.json(v) == expected
+        buf = UInt8[0xaa]
+        pos = JSON.json_into!(buf, 2, v)
+        @test buf[1] == 0xaa
+        @test String(buf[2:pos-1]) == expected
+        io = IOBuffer()
+        JSON.json(io, v; bufsize=1)
+        @test String(take!(io)) == expected
+    end
+
     # Signed and unsigned boundaries in records and vectors.
     rmin = FastIntRow(typemin(Int8), typemin(Int16), typemin(Int32), typemin(Int64),
         typemin(UInt8), typemin(UInt16), typemin(UInt32), typemin(UInt64),
