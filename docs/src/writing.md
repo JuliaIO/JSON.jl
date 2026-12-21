@@ -40,6 +40,22 @@ For values that don't fall into one of the above categories, `JSON.lower` will b
 
 Types, modules, functions, and Julia's code and method objects (`Method`, `Core.CodeInfo`, `GlobalRef`, stack frames, and the `Base.InterpreterIP` entries of a backtrace) are written as strings (`string(x)`), not as objects of their fields.
 
+## Reusing a byte buffer
+
+Use [`JSON.json_into!`](@ref) to write at a byte position in a vector you own.
+The function returns the next position and grows the vector as needed.
+It accepts the same formatting options as [`JSON.json`](@ref).
+
+```julia
+buf = Vector{UInt8}(undef, 1024)
+next = JSON.json_into!(buf, 1, (id=1, name="Ada"))
+write(io, view(buf, 1:next-1))
+```
+
+Start at 1 again to reuse the buffer. To append instead, pass `next` as the
+starting position. Only the written range contains output. Keep the input
+separate from the destination buffer.
+
 ## Customizing JSON Output
 
 [`JSON.json`](@ref) supports numerous keyword arguments to control how data is serialized:

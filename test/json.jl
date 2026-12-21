@@ -1025,6 +1025,25 @@ struct FastAlternatingLower
 end
 StructUtils.lower(::JSON.JSONStyle, x::FastAlternatingLower) = x.wrap ? (wrapped = x.id, extra = "0123456789"^20) : x
 
+struct PartialRecord
+    name::String
+    PartialRecord() = new()
+end
+
+struct CustomFields
+    value::Int
+end
+function StructUtils.applyeach(::JSON.JSONStyle, f, x::CustomFields)
+    f("skipped", JSON.Omit())
+    x.value > 0 && f("line\nkey", [x.value])
+    return nothing
+end
+
+struct SkipRow
+    id::Int
+end
+StructUtils.lower(::JSON.JSONStyle, x::SkipRow) = x.id < 0 ? JSON.Omit() : x
+
 @testset "fast struct writer, integer LUT, and json_into!" begin
     # Integer LUT covers boundaries and every digit-count tier.
     for T in (Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64)
@@ -1033,7 +1052,7 @@ StructUtils.lower(::JSON.JSONStyle, x::FastAlternatingLower) = x.wrap ? (wrapped
         end
     end
     for p in 0:18
-        v = 10^p
+        v = Int64(10)^p
         @test JSON.json(v) == string(v)
         @test JSON.json(v - 1) == string(v - 1)
         @test JSON.json(-v) == string(-v)
@@ -1043,7 +1062,7 @@ StructUtils.lower(::JSON.JSONStyle, x::FastAlternatingLower) = x.wrap ? (wrapped
         @test JSON.json(v) == string(v)
     end
 
-    # Bounded flat struct and Vector{Struct} match pretty=0 generic formatting.
+    # Signed and unsigned boundaries in records and vectors.
     rmin = FastIntRow(typemin(Int8), typemin(Int16), typemin(Int32), typemin(Int64),
         typemin(UInt8), typemin(UInt16), typemin(UInt32), typemin(UInt64),
         false, nothing, Float32(-1.25), -3.5)
@@ -1102,7 +1121,34 @@ StructUtils.lower(::JSON.JSONStyle, x::FastAlternatingLower) = x.wrap ? (wrapped
     # Keyword options and bounds checks work on json_into!.
     p_pretty = JSON.json_into!(bigbuf, 1, (a=1, b=nothing); omit_null=true)
     @test String(copy(view(bigbuf, 1:p_pretty-1))) == "{\"a\":1}"
-    @test_throws BoundsError JSON.json_into!(bigbuf, 0, m1)
+    for bad in (-1, 0, length(bigbuf) + 2, typemax(Int))
+        @test_throws BoundsError JSON.json_into!(bigbuf, bad, m1)
+    end
+    @test_throws ArgumentError JSON.json_into!(bigbuf, 1, bigbuf)
+
+    # Compare compact output to the streaming writer, including its field
+    # visitation and handling of undefined and omitted values.
+    partial = Vector{FastMixedRow}(undef, 2)
+    partial[2] = m2
+    skipped = SkipRow.([-1, 1, -2, 2, -3])
+    @test JSON.json(skipped) == "[{\"id\":1},{\"id\":2}]"
+    @test JSON.json(CustomFields(0)) == "{}"
+    @test JSON.json(PartialRecord()) == "{\"name\":null}"
+    for x in (partial, PartialRecord(), CustomFields(1), skipped, alt, rmax,
+              Union{}[], [m1, m2], [rmin, rmax], view(rows, 1:2), nt_esc)
+        io = IOBuffer()
+        JSON.json(io, x; bufsize=1)
+        expected = take!(io)
+        @test JSON.json(Vector{UInt8}, x) == expected
+        out = UInt8[0xaa]
+        n = JSON.json_into!(out, 2, x)
+        @test out[1] == 0xaa
+        @test out[2:n-1] == expected
+    end
+    out = UInt8[]
+    n = JSON.json_into!(out, 1, rows; pretty=true, omit_null=true)
+    @test String(out[1:n-1]) == JSON.json(rows; pretty=true, omit_null=true)
+    @test_throws ArgumentError JSON.json_into!(out, 1, JSON.Omit())
 end
 
 end # @testset "JSON.json"
