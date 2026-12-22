@@ -288,10 +288,10 @@ function _withparsecontext(f::F, root::LazyValue, context::_ErrorContext) where 
     end
 end
 
-function _parsecontext(x, ::Type{T}, dicttype, null, style) where {T}
+function _parsecontext(x, ::Type{T}, ::Type{O}, null, style) where {T,O}
     context = _ErrorContext(x)
     return _withparsecontext(x, context) do
-        _parse(x, T, dicttype, null, _contextstyle(style, context))
+        _parse(x, T, O, null, _contextstyle(style, context))
     end
 end
 
@@ -396,13 +396,15 @@ _withoutcontext(kw) = Base.structdiff(values(kw), NamedTuple{(:error_context,)})
 
 # Buffer customization stays at the StructUtils style/make/lift boundary;
 # a parse method specialized on LazyValue applies to direct LazyValue inputs.
-function parse(buf::Union{AbstractVector{UInt8},AbstractString}, ::Type{T}=Any;
+# Inlining preserves literal keyword types such as `dicttype=Dict{String,Any}`
+# through `Core.kwcall` in `juliac --trim=safe` builds.
+@inline function parse(buf::Union{AbstractVector{UInt8},AbstractString}, ::Type{T}=Any;
     dicttype::Type{O}=DEFAULT_OBJECT_TYPE, null=nothing, style::StructStyle=StructUtils.DefaultStyle(),
     unknown_fields::Symbol=:ignore, kw...) where {T,O}
     error_context = _errorcontext(kw)
     x = lazy(buf; _withoutcontext(kw)...)
     st = jsonreadstyle(T, O, null, style, unknown_fields)
-    return error_context ? _parsecontext(x, T, dicttype, null, st) : _parse(x, T, dicttype, null, st)
+    return error_context ? _parsecontext(x, T, O, null, st) : _parse(x, T, O, null, st)
 end
 
 @inline function parse!(buf::Union{AbstractVector{UInt8},AbstractString}, x::T;
@@ -414,13 +416,13 @@ end
     return error_context ? _parsecontext!(source, x, st) : _parse!(source, x, st)
 end
 
-function parse(x::LazyValue, ::Type{T}=Any;
+@inline function parse(x::LazyValue, ::Type{T}=Any;
     dicttype::Type{O}=DEFAULT_OBJECT_TYPE, null=nothing, style::StructStyle=StructUtils.DefaultStyle(),
     unknown_fields::Symbol=:ignore, kw...) where {T,O}
     error_context = _errorcontext(kw)
     isempty(_withoutcontext(kw)) || Base.kwerr(values(kw), parse, x, T)
     st = jsonreadstyle(T, O, null, style, unknown_fields)
-    return error_context ? _parsecontext(x, T, dicttype, null, st) : _parse(x, T, dicttype, null, st)
+    return error_context ? _parsecontext(x, T, O, null, st) : _parse(x, T, O, null, st)
 end
 
 function _parse(x::LazyValue, ::Type{T}, dicttype::Type{O}, null, style::StructStyle) where {T,O}

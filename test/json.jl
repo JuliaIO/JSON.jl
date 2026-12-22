@@ -1177,4 +1177,33 @@ StructUtils.lower(::JSON.JSONStyle, x::SkipRow) = x.id < 0 ? JSON.Omit() : x
     @test_throws ArgumentError JSON.json_into!(out, 1, JSON.Omit())
 end
 
+@testset "escape_html option" begin
+    dangerous = "</script><img src=x onerror=alert(1)>&a\u2028b\u2029c"
+    # Default leaves HTML characters unescaped.
+    @test JSON.json(dangerous) == "\"</script><img src=x onerror=alert(1)>&a\u2028b\u2029c\""
+    # escape_html=true escapes <, >, &, U+2028, and U+2029 in both keys and values.
+    escaped_str = JSON.json(dangerous; escape_html=true)
+    @test escaped_str == "\"\\u003c/script\\u003e\\u003cimg src=x onerror=alert(1)\\u003e\\u0026a\\u2028b\\u2029c\""
+    @test JSON.parse(escaped_str) == dangerous
+
+    obj = Dict("<key&>" => "</script>\u2028\u2029", "plain" => "hello")
+    encoded = JSON.json(obj; escape_html=true)
+    @test !occursin('<', encoded) && !occursin('>', encoded) && !occursin('&', encoded)
+    @test !occursin('\u2028', encoded) && !occursin('\u2029', encoded)
+    @test JSON.parse(encoded) == obj
+
+    # Works with structs, IO streaming, json_into!, Vector{UInt8}, and jsonlines.
+    io = IOBuffer()
+    JSON.json(io, [(; html = "<b>a & b</b>")]; jsonlines=true, escape_html=true)
+    @test String(take!(io)) == "{\"html\":\"\\u003cb\\u003ea \\u0026 b\\u003c/b\\u003e\"}\n"
+    buf = Vector{UInt8}(undef, 8)
+    n = JSON.json_into!(buf, 1, (; s = "<>&"); escape_html=true)
+    @test String(buf[1:n-1]) == "{\"s\":\"\\u003c\\u003e\\u0026\"}"
+    @test String(JSON.json(Vector{UInt8}, "<&>"; escape_html=true)) == "\"\\u003c\\u0026\\u003e\""
+    # Non-U+2028/2029 3-byte UTF-8 sequences starting with 0xe2 (e.g. '€' = E2 82 AC, '—' = E2 80 94) stay intact.
+    utf8_mix = "€—\u2028\u2029<"
+    @test JSON.json(utf8_mix; escape_html=true) == "\"€—\\u2028\\u2029\\u003c\""
+    @test JSON.parse(JSON.json(utf8_mix; escape_html=true)) == utf8_mix
+end
+
 end # @testset "JSON.json"

@@ -529,6 +529,10 @@ All methods accept the following keyword arguments:
 - `allownan::Bool=false`: If `true`, allow `Inf`, `-Inf`, and `NaN` in the output.
   If `false`, throw an error if `Inf`, `-Inf`, or `NaN` is encountered.
 
+- `escape_html::Bool=false`: If `true`, additionally escape `<`, `>`, `&`, `U+2028`,
+  and `U+2029` as `\\uXXXX` sequences so the serialized JSON is safe to embed
+  directly inside HTML `<script>` tags (for example `<script type="application/ld+json">`).
+
 - `jsonlines::Bool=false`: If `true`, input must be array-like and the output will be written in the JSON Lines format,
   where each element of the array is written on a separate line (i.e. separated by a single newline character '\`\\n\`').
   If `false`, the output will be written in the standard JSON format.
@@ -688,6 +692,7 @@ function json end
     omit_null::Union{Bool, Nothing} = nothing
     omit_empty::Union{Bool, Nothing} = nothing
     allownan::Bool = false
+    escape_html::Bool = false
     jsonlines::Bool = false
     pretty::Int = 0
     ninf::String = "-Infinity"
@@ -1012,7 +1017,7 @@ for sig in (:((f::WriteClosure{JS, arraylike, I})(key, val) where {JS, arraylike
         pos = indent(buf, pos, ind, f.depth, io, bufsize)
         # if not an array, we need to write the key + ':'
         if !arraylike
-            pos = _string(buf, pos, checkkey(key), io, bufsize)
+            pos = _string(buf, pos, checkkey(key), io, bufsize, f.opts.escape_html)
             @checkn 1
             buf[pos] = UInt8(':')
             pos += 1
@@ -1054,7 +1059,7 @@ end
 
 @noinline throwjsonlines() = throw(ArgumentError("jsonlines only supported for arraylike"))
 
-withoutlines(opts::WriteOptions) = WriteOptions(; omit_null=opts.omit_null, omit_empty=opts.omit_empty, allownan=opts.allownan, jsonlines=false, pretty=opts.pretty, ninf=opts.ninf, inf=opts.inf, nan=opts.nan, inline_limit=opts.inline_limit, float_style=opts.float_style, float_precision=opts.float_precision, sort_keys=opts.sort_keys, bufsize=opts.bufsize, style=opts.style)
+withoutlines(opts::WriteOptions) = WriteOptions(; omit_null=opts.omit_null, omit_empty=opts.omit_empty, allownan=opts.allownan, escape_html=opts.escape_html, jsonlines=false, pretty=opts.pretty, ninf=opts.ninf, inf=opts.inf, nan=opts.nan, inline_limit=opts.inline_limit, float_style=opts.float_style, float_precision=opts.float_precision, sort_keys=opts.sort_keys, bufsize=opts.bufsize, style=opts.style)
 
 # assume x is lowered value
 function json!(buf, pos, x, opts::WriteOptions, ancestor_stack::Union{Nothing, Vector{Any}}=nothing, io::Union{Nothing, IO}=nothing, ind::Int=opts.pretty, depth::Int=0, bufsize::Int=opts.bufsize)
@@ -1064,7 +1069,7 @@ function json!(buf, pos, x, opts::WriteOptions, ancestor_stack::Union{Nothing, V
     elseif x isa Null
         return _null(buf, pos, io, bufsize)
     elseif x isa AbstractString
-        return _string(buf, pos, x, io, bufsize)
+        return _string(buf, pos, x, io, bufsize, opts.escape_html)
     # write JSONText out directly
     elseif x isa JSONText
         val = x.value
@@ -1161,7 +1166,7 @@ function json!(buf, pos, x, opts::WriteOptions, ancestor_stack::Union{Nothing, V
         @inbounds buf[pos] = opts.jsonlines ? UInt8('\n') : al ? UInt8(']') : UInt8('}')
         return pos + 1
     else
-        return _string(buf, pos, x, io, bufsize)
+        return _string(buf, pos, x, io, bufsize, opts.escape_html)
     end
 end
 
@@ -1174,23 +1179,52 @@ function _null(buf, pos, io, bufsize)
     return pos + 4
 end
 
-_string(buf, pos, x, io, bufsize) = _string(buf, pos, string(x), io, bufsize)
-_string(buf, pos, x::LazyValues, io, bufsize) = _string(buf, pos, getindex(x), io, bufsize)
+_string(buf, pos, x, io, bufsize, escape_html::Bool=false) =
+    _string(buf, pos, string(x), io, bufsize, escape_html)
+_string(buf, pos, x::LazyValues, io, bufsize, escape_html::Bool=false) =
+    _string(buf, pos, getindex(x), io, bufsize, escape_html)
 
-function _string(buf, pos, x::AbstractString, io, bufsize)
+function _string(buf, pos, x::AbstractString, io, bufsize, escape_html::Bool=false)
     # the escape tables and the byte buffer take UTF-8 code units
-    codeunit(x) === UInt8 || return _string(buf, pos, String(x), io, bufsize)
+    codeunit(x) === UInt8 || return _string(buf, pos, String(x), io, bufsize, escape_html)
     sz = ncodeunits(x)
-    el = escapelength(x)
+    el = escape_html ? html_escapelength(x) : escapelength(x)
     @checkn (el + 2)
     @inbounds buf[pos] = UInt8('"')
     pos += 1
     if el > sz
-        for i = 1:sz
-            @inbounds escbytes = ESCAPECHARS[codeunit(x, i) + 1]
-            for j = 1:length(escbytes)
-                @inbounds buf[pos] = escbytes[j]
-                pos += 1
+        if escape_html
+            i = 1
+            while i <= sz
+                @inbounds b = codeunit(x, i)
+                if b == 0xe2 && i + 2 <= sz && @inbounds(codeunit(x, i + 1) == 0x80)
+                    @inbounds b2 = codeunit(x, i + 2)
+                    if b2 == 0xa8 || b2 == 0xa9
+                        @inbounds buf[pos] = UInt8('\\')
+                        @inbounds buf[pos + 1] = UInt8('u')
+                        @inbounds buf[pos + 2] = UInt8('2')
+                        @inbounds buf[pos + 3] = UInt8('0')
+                        @inbounds buf[pos + 4] = UInt8('2')
+                        @inbounds buf[pos + 5] = b2 == 0xa8 ? UInt8('8') : UInt8('9')
+                        pos += 6
+                        i += 3
+                        continue
+                    end
+                end
+                @inbounds escbytes = HTML_ESCAPECHARS[b + 1]
+                for j = 1:length(escbytes)
+                    @inbounds buf[pos] = escbytes[j]
+                    pos += 1
+                end
+                i += 1
+            end
+        else
+            for i = 1:sz
+                @inbounds escbytes = ESCAPECHARS[codeunit(x, i) + 1]
+                for j = 1:length(escbytes)
+                    @inbounds buf[pos] = escbytes[j]
+                    pos += 1
+                end
             end
         end
     else
@@ -1307,7 +1341,7 @@ function _number(buf, pos, x::Number, opts::WriteOptions, io, bufsize)
         end
     else
         str = tostring(x)
-        isjsonnumber(str) || return _string(buf, pos, str, io, bufsize)
+        isjsonnumber(str) || return _string(buf, pos, str, io, bufsize, opts.escape_html)
         return _numbertext(buf, pos, str, io, bufsize)
     end
 end
