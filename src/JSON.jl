@@ -82,10 +82,9 @@ end
 
     li = pos > 20 ? min(pos - 9, n) : 1
     ri = min(n, pos + 20)
-    snippet_bytes = cus[li:ri]
     snippet_pos = pos - li + 1
     # control characters print as one space, so replace them before measuring widths
-    snippet = replace(String(copy(snippet_bytes)), r"[\b\f\n\r\t]" => " ")
+    snippet = replace(String(cus[li:ri]), in("\b\f\n\r\t") => " ")
     # find error position; if snippet has multi-codepoint chars,
     # translate pos to char index, accounting for textwidth of char
     erri = 1

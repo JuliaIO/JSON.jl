@@ -1245,6 +1245,12 @@ StructUtils.@tags struct Lifted
     a::Int64 &(json=(lift=x -> 10x,),)
     b::Float64 &(json=(lift=x -> 2x,),)
 end
+StructUtils.@tags struct Measurement
+    elapsed::Float64 &(json=(lift=x -> Float64(x - 10_000_000_000_000_000_000),),)
+    logweight::Float64 &(json=(lift=x -> Float64(log10(x)),),)
+end
+struct PicosecondsToNanoseconds <: JSON.JSONStyle end
+StructUtils.lift(::PicosecondsToNanoseconds, ::Type{Int64}, x::Integer) = (Int64(div(x, 1000)), nothing)
 struct DoubleInts <: JSON.JSONStyle end
 StructUtils.lift(::DoubleInts, ::Type{T}, x::Integer) where {T<:Integer} = (T(2x), nothing)
 struct UnknownKeys <: JSON.JSONStyle
@@ -1265,6 +1271,9 @@ end
     @test JSON.parse("{\"a\":1,\"b\":1.5}", Lifted) == Lifted(10, 3.0)
     @test JSON.parse("1", Int64; style=DoubleInts()) == 2
     @test JSON.parse("[1,2]", Vector{Int64}; style=DoubleInts()) == [2, 4]
+    # Subtract the time origin and take logs before narrowing to Float64.
+    @test JSON.parse("""{"elapsed":10000000000000000001,"logweight":1e400}""", Measurement) == Measurement(1.0, 400.0)
+    @test JSON.parse("10000000000000000000", Int64; style=PicosecondsToNanoseconds()) == 10_000_000_000_000_000
     # a custom style's `unknownfield` gets `String` keys, not pointers into the input
     st = UnknownKeys(Any[])
     JSON.parse("{\"a\":1,\"zz\":2}", OnlyA; style=st)
@@ -1375,4 +1384,48 @@ end
     @test_throws InexactError JSON.parse("1e2001", BigInt)
     @test_throws InexactError JSON.parse("[1e1000000000]", Vector{BigInt})
     @test @allocated(try JSON.parse("1e1000000000", BigInt) catch end) < 1_000_000
+end
+
+@testset "fixed-width typed parses avoid PCRE, BigInt, and BigFloat" begin
+    # Fixed-width float targets return Inf/-Inf on overflow and round oversized integers directly.
+    @test JSON.parse("1e400", Float64) === Inf
+    @test JSON.parse("-1e400", Float64) === -Inf
+    @test JSON.parse("1e400", Float32) === Inf32
+    @test JSON.parse("999999999999999999999999999", Float64) === 1.0e27
+    @test JSON.parse("0e+01234567890123456789", Float64) === 0.0
+    @test JSON.parse("-0e+01234567890123456789", Float64) === -0.0
+
+    # Overflowing integer tokens into <=64-bit signed / <=32-bit unsigned targets throw directly.
+    for T in (Bool, Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64)
+        @test_throws InexactError JSON.parse("9223372036854775808", T)
+        @test_throws InexactError JSON.parse("-9223372036854775809", T)
+    end
+
+    # Type mismatches on default-style fixed scalars still validate syntax and raise MethodError.
+    @test_throws MethodError JSON.parse("123", String)
+    @test_throws MethodError JSON.parse("{}", Int64)
+    @test_throws MethodError JSON.parse("[]", Float64)
+    @test_throws MethodError JSON.parse("{}", String)
+    @test_throws ArgumentError JSON.parse("{\"bad\":", Int64)
+    @test JSON.parse("123", Nothing) === nothing
+    @test JSON.parse("123", Missing) === missing
+
+    # Skipping overflowing or `allownan` numbers validates without converting.
+    @test JSON.parse("{\"skip\":1e400,\"a\":1}", @NamedTuple{a::Int}) == (a = 1,)
+    @test JSON.parse("{\"skip\":NaN,\"a\":2}", @NamedTuple{a::Int}; allownan=true) == (a = 2,)
+    @test_throws ArgumentError JSON.parse("{\"skip\":1.,\"a\":1}", @NamedTuple{a::Int})
+
+    # Verify lowered/typed IR does not pull in PCRE2, BigInt, or BigFloat.
+    ci_inv = only(Base.code_typed(JSON._invalid, (JSON.Error, Vector{UInt8}, Int, String)))[1]
+    @test !any(s -> occursin("PCRE", string(s)) || occursin("Regex", string(s)), ci_inv.code)
+
+    LV = JSON.LazyValue{Vector{UInt8}}
+    has_big(ci) = any(s -> occursin("BigInt", string(s)) || occursin("BigFloat", string(s)), ci.code)
+    @test !has_big(only(Base.code_typed(JSON.skipnumber, (LV,)))[1])
+    # Reflect through calls with a literal type, as real callers specialize: since Julia 1.14,
+    # a `Type{Int64}` argument type leaves `T === Int64` unfolded (JuliaLang/julia#63965).
+    @test !has_big(only(Base.code_typed(x -> JSON.parsenumber(x, Int64), (LV,)))[1])
+    if !isdefined(JSON.Parsers, :xparse2)
+        @test !has_big(only(Base.code_typed(x -> JSON.parsenumber(x, Float64), (LV,)))[1])
+    end
 end
