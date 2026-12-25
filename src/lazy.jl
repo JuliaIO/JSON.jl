@@ -206,9 +206,9 @@ Base.lastindex(x::LazyValues) = length(x)
 function StructUtils.applyeach(st::StructUtils.StructStyle, f, x::LazyValues)
     type = gettype(x)
     if type == JSONTypes.OBJECT
-        return applyobject(_contextcallback(st, f), x)
+        return applyobject(f, x, _contextof(st))
     elseif type == JSONTypes.ARRAY
-        return applyarray(_contextcallback(st, f), x)
+        return applyarray(f, x, _contextof(st))
     end
     typename = get(JSONTypes.names, type, "UNKNOWN")
     throw(ArgumentError(string(
@@ -291,7 +291,8 @@ end
 # PtrString can be compared to String via `==` or `isequal` to help avoid allocating the full String in some cases
 # returns a `pos` value that notes the next position where parsing should continue
 # this is essentially the `StructUtils.applyeach` implementation for LazyValues w/ type OBJECT
-function applyobject(keyvalfunc, x::LazyValues)
+# `context` records where `keyvalfunc` failed under `error_context=true` (see `_callwithcontext`)
+function applyobject(keyvalfunc::F, x::LazyValues, context=nothing) where {F}
     pos::Int = getpos(x)
     buf = getbuf(x)
     len = getlength(buf)
@@ -326,7 +327,7 @@ function applyobject(keyvalfunc, x::LazyValues)
             @nextbyte
             # we're now positioned at the start of the value
             val = _lazy(buf, pos, len, b, opts, false, depth)
-            ret = keyvalfunc(key, val)
+            ret = _callwithcontext(context, keyvalfunc, key, val)
         end
         # if ret is an EarlyReturn, then we're short-circuiting
         # parsing via e.g. selection syntax, so return immediately
@@ -406,14 +407,14 @@ lineopts(opts::LazyOptions) = LazyOptions(; allownan=opts.allownan, ninf=opts.ni
 # so we use the index as the key
 # returns a `pos` value that notes the next position where parsing should continue
 # this is essentially the `StructUtils.applyeach` implementation for LazyValues w/ type ARRAY
-function applyarray(keyvalfunc, x::LazyValues)
+function applyarray(keyvalfunc::F, x::LazyValues, context=nothing) where {F}
     pos::Int = getpos(x)
     buf = getbuf(x)
     len = getlength(buf)
     opts = getopts(x)
     depth = getdepth(x) + Int32(1)
     depth > opts.maxdepth && toodeep(pos, opts.maxdepth)
-    opts.jsonlines && return applylines(keyvalfunc, buf, pos, len, opts, depth)
+    opts.jsonlines && return applylines(keyvalfunc, context, buf, pos, len, opts, depth)
     b = getbyte(buf, pos)
     if b != UInt8('[')
         error = ExpectedOpeningArrayChar
@@ -426,7 +427,7 @@ function applyarray(keyvalfunc, x::LazyValues)
     while true
         # we're now positioned at the start of the value
         val = _lazy(buf, pos, len, b, opts, false, depth)
-        ret = keyvalfunc(i, val)
+        ret = _callwithcontext(context, keyvalfunc, i, val)
         ret isa StructUtils.EarlyReturn && return ret
         # if keyvalfunc didn't materialize `val` and return an
         # updated `pos`, then we need to skip val ourselves
@@ -450,7 +451,7 @@ end
 
 # `applyarray` for JSON Lines input: an implicit array of the input's lines, delimited by
 # newlines rather than brackets and commas (see `@jsonlines_checks`)
-function applylines(keyvalfunc, buf, pos::Int, len, opts, depth)
+function applylines(keyvalfunc::F, context, buf, pos::Int, len, opts, depth) where {F}
     local error::Error # set inside the loop, read at the label after it
     # an input with no lines starts past its end
     pos > len && return pos
@@ -459,7 +460,7 @@ function applylines(keyvalfunc, buf, pos::Int, len, opts, depth)
     i = 1
     while true
         val = _lazy(buf, pos, len, b, opts, false, depth)
-        ret = keyvalfunc(i, val)
+        ret = _callwithcontext(context, keyvalfunc, i, val)
         ret isa StructUtils.EarlyReturn && return ret
         pos = (ret isa Int && ret > pos) ? ret : skip(val)
         @jsonlines_checks

@@ -199,6 +199,38 @@ function exercise_custom_style_parse()::Nothing
     return nothing
 end
 
+# `f` must fail with a `JSON.ParseError` at `path`, caused by a `C`.
+function fails_at(f::F, path::String, ::Type{C})::Bool where {F,C}
+    err = try
+        f()
+        nothing
+    catch err
+        err
+    end
+    err isa JSON.ParseError || return false
+    return err.path == path && err.cause isa C && !isempty(err.backtrace::Vector)
+end
+
+function exercise_error_context()::Nothing
+    text = "{\"item\":{\"id\":1,\"name\":\"one\"},\"items\":[{\"id\":2,\"name\":\"two\"},{\"id\":3,\"name\":4}]," *
+        "\"tags\":[],\"note\":null}"
+    good = replace(text, "4}" => "\"three\"}")
+    checked(length(JSON.parse(good, TrimRoot; error_context=true).items) == 2, "error_context=true parse failed")
+    checked(fails_at(() -> JSON.parse(text, TrimRoot; error_context=true), "/items/1/name", MethodError),
+        "nested field context failed")
+    checked(fails_at(() -> JSON.parse(text, TrimRoot; error_context=true, style=TrimReadStyle()),
+        "/items/1/name", MethodError), "custom-style field context failed")
+    checked(fails_at(() -> JSON.parse("[1,2.5]", Vector{Int}; error_context=true), "/1", InexactError),
+        "array item context failed")
+    checked(fails_at(() -> JSON.parse("{\"a/b\":{\"c\":\"x\"}}", Dict{String,Dict{String,Int}}; error_context=true),
+        "/a~1b/c", MethodError), "dictionary key context failed")
+    checked(fails_at(() -> JSON.parse("{\"value\":[1,tru]}", TrimAnyField; error_context=true), "/value", ArgumentError),
+        "syntax error context failed")
+    checked(fails_at(() -> JSON.parse!("{\"value\":\"x\"}", TrimMutable(); error_context=true), "/value", MethodError),
+        "parse! context failed")
+    return nothing
+end
+
 function exercise_write_entrypoints()::Nothing
     obj = JSON.Object{String, Int}("score" => 7.0)
     obj[:score] = 10
@@ -280,6 +312,7 @@ function run_json_trim_public_entrypoints()::Nothing
     exercise_lazy_entrypoints()
     exercise_parse_entrypoints()
     exercise_custom_style_parse()
+    exercise_error_context()
     exercise_write_entrypoints()
     exercise_nested_any()
     return nothing
