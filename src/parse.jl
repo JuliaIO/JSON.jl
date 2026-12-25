@@ -221,7 +221,7 @@ end
 
 # The context of a parse with `error_context=true`, otherwise `nothing`.
 @inline _contextof(_) = nothing
-@inline _contextof(st::JSONReadStyle{O,T,S,<:_ErrorContext}) where {O,T,S} = st.context
+@inline _contextof(st::JSONReadStyle) = st.context
 @inline _contextof(ctx::_UntypedContext) = ctx.context
 
 _untypednull(null) = null
@@ -292,8 +292,10 @@ objecttype(::JSONReadStyle{OT}) where {OT} = OT
 nullvalue(::StructStyle) = nothing
 nullvalue(st::JSONReadStyle) = st.null
 
-# Custom styles retain the generic make/lift hooks, including lazy-source lifts.
-const _DefaultReadStyle = JSONReadStyle{O,N,StructUtils.DefaultStyle,Nothing} where {O,N}
+const _DefaultReadStyle = JSONReadStyle{O,N,StructUtils.DefaultStyle} where {O,N}
+# Only the recursive callbacks for Any values need to exclude error contexts.
+# With a context, Julia 1.12 and 1.13 can verify the recursion through make instead.
+const _DirectReadStyle = JSONReadStyle{O,N,StructUtils.DefaultStyle,Nothing} where {O,N}
 
 StructUtils.initialize(::JSONReadStyle, ::Type{Object}, source) = DEFAULT_OBJECT_TYPE()
 
@@ -549,13 +551,13 @@ end
 _objectkey(ctx, ::Type, k) = String(k) # untyped parse: keys are Strings
 _objectkey(st::StructStyle, ::Type{K}, k) where {K} = StructUtils.liftkey(st, K, k)
 
-# a typed parse with the caller's own style rather than the default one
-_customstyle(ctx) = ctx isa StructStyle && !(ctx isa _DefaultReadStyle)
+# Untyped parses and the default style without diagnostics pass values directly to callbacks.
+_directvalues(ctx) = !(ctx isa StructStyle) || ctx isa _DirectReadStyle
 
 function (oc::ObjectClosure{K,V})(k, v) where {K,V}
     # a custom style's hooks give values of any type, and handing one to the callback below
     # would be a dynamic call, which `juliac --trim` can't compile
-    V === Any && !_customstyle(oc.ctx) &&
+    V === Any && _directvalues(oc.ctx) &&
         return applyvalue(val -> insert_or_overwrite!(oc, _objectkey(oc.ctx, K, k), val), v, oc.ctx)
     val, pos = StructUtils.make(oc.ctx, V, v)
     insert_or_overwrite!(oc, _objectkey(oc.ctx, K, k), val)
@@ -619,11 +621,11 @@ end
     JSON.applyvalue(f, x::LazyValue, style::StructUtils.StructStyle) -> pos
 
 Materialize `x` as the untyped `JSON.parse` would, with `style`'s object type and null
-value, call `f(value)`, and return the position past `x`. With the default read style,
+value, call `f(value)`, and return the position past `x`. With the default read style and diagnostics off,
 `value` reaches `f` with its concrete type, so no `(value::Any, pos)` pair is boxed.
 Custom styles use their `StructUtils.make` and `StructUtils.lift` hooks instead.
 """
-function applyvalue(f, x::LazyValues, st::_DefaultReadStyle)
+function applyvalue(f, x::LazyValues, st::_DirectReadStyle)
     type = gettype(x)
     if type == JSONTypes.OBJECT
         obj, pos = StructUtils.make(st, objecttype(st), x)
@@ -694,6 +696,8 @@ function StructUtils.make(st::StructStyle, ::Type{Any}, x::LazyValues)
     elseif type == JSONTypes.NUMBER
         return StructUtils.lift(st, Number, x)
     elseif type == JSONTypes.NULL
+        # The default style uses the supplied value as-is, even when its type has no constructor.
+        st isa _DefaultReadStyle && return nullvalue(st), getpos(x) + 4
         # lifted to the type of the parse's `null` value, so `null=missing` reaches nested values
         return StructUtils.lift(st, typeof(nullvalue(st)), x)
     elseif type == JSONTypes.TRUE || type == JSONTypes.FALSE
@@ -709,17 +713,17 @@ function applyvalue(f, x::LazyValues, st::StructStyle)
     return pos
 end
 
-function StructUtils.make(st::_DefaultReadStyle, ::Type{Any}, x::LazyValues)
+function StructUtils.make(st::_DirectReadStyle, ::Type{Any}, x::LazyValues)
     box = Ref{Any}()
     pos = applyvalue(v -> (box[] = v), x, st)
     return box[], pos
 end
 
-function StructUtils.make(st::_DefaultReadStyle, ::Type{Vector{Any}}, x::LazyValues)
+function StructUtils.make(st::_DirectReadStyle, ::Type{Vector{Any}}, x::LazyValues)
     gettype(x) == JSONTypes.ARRAY ||
         return @invoke StructUtils.make(st::StructStyle, Vector{Any}::Type, x::Any)
     arr = sizehint!(StructUtils.initialize(st, Vector{Any}, x), 16)
-    pos = applyarray((_, v) -> applyvalue(val -> push!(arr, val), v, st), x, _contextof(st))
+    pos = applyarray((_, v) -> applyvalue(val -> push!(arr, val), v, st), x)
     return arr, pos
 end
 
@@ -728,9 +732,7 @@ end
 function _makeobject(st::JSONReadStyle, ::Type{O}, x::LazyValues) where {O<:Object}
     gettype(x) == JSONTypes.OBJECT ||
         return @invoke StructUtils.make(st::StructStyle, O::Type, x::Any)
-    obj = StructUtils.initialize(st, O, x)
-    pos = applyobject(ObjectClosure(obj, st), x, _contextof(st))
-    return obj, pos
+    return _makeobjectvalue(st, O, x)
 end
 
 StructUtils.make(st::_DefaultReadStyle, ::Type{O}, x::LazyValues) where {O<:Object} = _makeobject(st, O, x)
@@ -741,14 +743,14 @@ function StructUtils.make!(st::_DefaultReadStyle, obj::Object, x::LazyValues)
     return applyobject(appendclosure(obj, st), x, _contextof(st))
 end
 # `Object{String,Any}` is also an `AbstractDict{String,Any}`, which has its own method below
-StructUtils.make(st::_DefaultReadStyle, ::Type{Object{String,Any}}, x::LazyValues) =
+StructUtils.make(st::_DirectReadStyle, ::Type{Object{String,Any}}, x::LazyValues) =
     _makeobject(st, Object{String,Any}, x)
 
-function StructUtils.make(st::_DefaultReadStyle, ::Type{T}, x::LazyValues) where {T<:AbstractDict{String,Any}}
+function StructUtils.make(st::_DirectReadStyle, ::Type{T}, x::LazyValues) where {T<:AbstractDict{String,Any}}
     gettype(x) == JSONTypes.OBJECT ||
         return @invoke StructUtils.make(st::StructStyle, T::Type, x::Any)
     dict = StructUtils.initialize(st, T, x)
-    pos = applyobject((k, v) -> applyvalue(val -> StructUtils.addkeyval!(dict, StructUtils.liftkey(st, String, k), val), v, st), x, _contextof(st))
+    pos = applyobject((k, v) -> applyvalue(val -> StructUtils.addkeyval!(dict, StructUtils.liftkey(st, String, k), val), v, st), x)
     return dict, pos
 end
 
@@ -855,7 +857,7 @@ function StructUtils.lift(style::JSONReadStyle, ::Type{T}, x::LazyValues, tags=(
             val, _ = StructUtils.lift(style, T, val1, tags)
             return val, pos
         end
-        if _customstyle(style)
+        if !_directvalues(style)
             val1, pos = _makecontainer(style, x)
         else
             out = ValueClosure()

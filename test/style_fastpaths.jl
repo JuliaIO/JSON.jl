@@ -154,10 +154,10 @@ end
     n = 20_000
     members = join(("\"k$i\":$i" for i in 1:n), ",")
     repeats = "{" * members * repeat(",\"k$n\":0", n) * "}"
-    for T in (Any, JSON.Object{String,Int}, JSON.Object{Symbol,Any})
-        JSON.parse("{\"k1\":1}", T)
+    for T in (Any, JSON.Object{String,Int}, JSON.Object{Symbol,Any}), error_context in (false, true)
+        JSON.parse("{\"k1\":1}", T; error_context)
         # overwriting by a scan from the first key took about 10 seconds here
-        t = @elapsed(result = JSON.parse(repeats, T))
+        t = @elapsed(result = JSON.parse(repeats, T; error_context))
         @test length(result) == n && result["k$n"] == 0
         @test t < 2
     end

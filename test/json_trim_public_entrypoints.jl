@@ -212,20 +212,33 @@ function fails_at(f::F, path::String, ::Type{C})::Bool where {F,C}
 end
 
 function exercise_error_context()::Nothing
-    text = "{\"item\":{\"id\":1,\"name\":\"one\"},\"items\":[{\"id\":2,\"name\":\"two\"},{\"id\":3,\"name\":4}]," *
-        "\"tags\":[],\"note\":null}"
-    good = replace(text, "4}" => "\"three\"}")
+    prefix = "{\"item\":{\"id\":1,\"name\":\"one\"},\"items\":[{\"id\":2,\"name\":\"two\"},{\"id\":3,\"name\":"
+    suffix = "}],\"tags\":[],\"note\":null}"
+    good = prefix * "\"three\"" * suffix
+    text = prefix * "4" * suffix
     checked(length(JSON.parse(good, TrimRoot; error_context=true).items) == 2, "error_context=true parse failed")
+    obj = JSON.parse("{\"a\":[1,{\"b\":null}]}", JSON.Object{String,Any}; error_context=true)
+    items = obj["a"]::Vector{Any}
+    checked(items[1] === Int64(1) && (items[2]::JSON.Object{String,Any})["b"] === nothing,
+        "nested Any values with error context failed")
     checked(fails_at(() -> JSON.parse(text, TrimRoot; error_context=true), "/items/1/name", MethodError),
         "nested field context failed")
     checked(fails_at(() -> JSON.parse(text, TrimRoot; error_context=true, style=TrimReadStyle()),
         "/items/1/name", MethodError), "custom-style field context failed")
     checked(fails_at(() -> JSON.parse("[1,2.5]", Vector{Int}; error_context=true), "/1", InexactError),
         "array item context failed")
+    checked(fails_at(() -> JSON.parse("1\n2.5\n", Vector{Int}; jsonlines=true, error_context=true), "/1", InexactError),
+        "JSON Lines item context failed")
+    checked(fails_at(() -> JSON.parse("[1,2.5]", Tuple{Int,Int}; error_context=true), "/1", InexactError),
+        "tuple member context failed")
+    checked(fails_at(() -> JSON.parse("[1,2]", Tuple{Int}; unknown_fields=:error, error_context=true), "/1", ArgumentError),
+        "extra tuple member context failed")
     checked(fails_at(() -> JSON.parse("{\"a/b\":{\"c\":\"x\"}}", Dict{String,Dict{String,Int}}; error_context=true),
         "/a~1b/c", MethodError), "dictionary key context failed")
     checked(fails_at(() -> JSON.parse("{\"value\":[1,tru]}", TrimAnyField; error_context=true), "/value", ArgumentError),
         "syntax error context failed")
+    checked(fails_at(() -> JSON.parse("{\"a\":[[1,]]}"; error_context=true), "/a/0", ArgumentError),
+        "untyped value context failed")
     checked(fails_at(() -> JSON.parse!("{\"value\":\"x\"}", TrimMutable(); error_context=true), "/value", MethodError),
         "parse! context failed")
     return nothing

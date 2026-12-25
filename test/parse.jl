@@ -250,6 +250,13 @@ end
     @test JSON.parse("{\"id\":1,\"any\":{\"type\":\"int\",\"value\":10}}", Q) == Q(1, (type="int", value=10))
     @test JSON.parse("{\"id\":1,\"any\":{\"type\":\"float\",\"value\":3.14}}", Q) == Q(1, (type="float", value=3.14))
     @test JSON.parse("{\"id\":1,\"any\":{\"type\":\"string\",\"value\":\"hi\"}}", Q) == Q(1, (type="string", value="hi"))
+    err = try
+        JSON.parse("{\"id\":1,\"any\":{\"type\":\"int\",\"value\":1.5}}", Q; error_context=true)
+    catch e
+        e
+    end
+    @test err isa JSON.ParseError
+    @test err.path == "/any/value" && err.cause isa InexactError
 end
 
 # https://github.com/JuliaIO/JSON.jl/issues/453 - custom JSONStyle dictlike dispatch

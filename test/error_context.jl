@@ -85,6 +85,8 @@ function StructUtils.make(st::StructUtils.StructStyle, ::Type{Retried{mode}}, x:
         catch
             if mode === :throw
                 throw_again()
+            elseif mode === :replace
+                error("replacement")
             elseif mode === :rethrow
                 StructUtils.make(st, Vector{Int}, x.final)
                 rethrow()
@@ -207,6 +209,9 @@ end
         end
 
         text = "{\"attempt\":[-2],\"final\":[-2]}"
+        err = captured(() -> JSON.parse("[$text]", Vector{Retried{:replace}}; error_context=true))
+        @test err isa JSON.ParseError
+        @test (err.path, err.position, err.cause) == ("/0", 2, ErrorException("replacement"))
         for (mode, path, position) in ((:retry, "/final/0", first(findlast("-2", text))),
                                        (:throw, "", 1),
                                        (:rethrow, "/attempt/0", first(findfirst("-2", text))))
@@ -215,6 +220,25 @@ end
             @test err.position == position
             @test err.cause === rejection
             mode === :throw && @test any(frame -> frame.func == :throw_again, stacktrace(err.backtrace))
+        end
+    end
+
+    @testset "default containers preserve values with diagnostics" begin
+        # identity is a singleton whose type has no zero-argument constructor.
+        text = "{\"a\":[null,1,2.5,{\"b\":true}],\"c\":1,\"c\":2}"
+        for T in (JSON.Object{String,Any}, Dict{String,Any})
+            expected = JSON.parse(text, T; null=identity)
+            actual = JSON.parse(text, T; null=identity, error_context=true)
+            @test actual isa T
+            @test actual == expected
+            @test actual["a"] isa Vector{Any}
+            @test actual["a"][1] === identity
+            @test actual["a"][2] === Int64(1)
+            @test actual["a"][3] === 2.5
+            @test actual["a"][4] isa JSON.Object{String,Any}
+            obj = T()
+            JSON.parse!(text, obj; null=identity, error_context=true)
+            @test obj == expected
         end
     end
 
