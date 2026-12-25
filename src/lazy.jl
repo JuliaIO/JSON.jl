@@ -291,7 +291,8 @@ end
 # PtrString can be compared to String via `==` or `isequal` to help avoid allocating the full String in some cases
 # returns a `pos` value that notes the next position where parsing should continue
 # this is essentially the `StructUtils.applyeach` implementation for LazyValues w/ type OBJECT
-# `context` records where `keyvalfunc` failed under `error_context=true` (see `_callwithcontext`)
+# Call the callback directly without diagnostics so Julia can inline it into each
+# traversal loop. Inlining _callwithcontext alone can leave a call per member.
 function applyobject(keyvalfunc::F, x::LazyValues, context=nothing) where {F}
     pos::Int = getpos(x)
     buf = getbuf(x)
@@ -327,7 +328,7 @@ function applyobject(keyvalfunc::F, x::LazyValues, context=nothing) where {F}
             @nextbyte
             # we're now positioned at the start of the value
             val = _lazy(buf, pos, len, b, opts, false, depth)
-            ret = _callwithcontext(context, keyvalfunc, key, val)
+            ret = context === nothing ? keyvalfunc(key, val) : _callwithcontext(context, keyvalfunc, key, val)
         end
         # if ret is an EarlyReturn, then we're short-circuiting
         # parsing via e.g. selection syntax, so return immediately
@@ -427,7 +428,7 @@ function applyarray(keyvalfunc::F, x::LazyValues, context=nothing) where {F}
     while true
         # we're now positioned at the start of the value
         val = _lazy(buf, pos, len, b, opts, false, depth)
-        ret = _callwithcontext(context, keyvalfunc, i, val)
+        ret = context === nothing ? keyvalfunc(i, val) : _callwithcontext(context, keyvalfunc, i, val)
         ret isa StructUtils.EarlyReturn && return ret
         # if keyvalfunc didn't materialize `val` and return an
         # updated `pos`, then we need to skip val ourselves
@@ -460,7 +461,7 @@ function applylines(keyvalfunc::F, context, buf, pos::Int, len, opts, depth) whe
     i = 1
     while true
         val = _lazy(buf, pos, len, b, opts, false, depth)
-        ret = _callwithcontext(context, keyvalfunc, i, val)
+        ret = context === nothing ? keyvalfunc(i, val) : _callwithcontext(context, keyvalfunc, i, val)
         ret isa StructUtils.EarlyReturn && return ret
         pos = (ret isa Int && ret > pos) ? ret : skip(val)
         @jsonlines_checks
