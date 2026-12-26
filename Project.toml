@@ -20,7 +20,7 @@ JSONArrowExt = ["ArrowTypes"]
 JSONSerializationExt = ["Serialization"]
 
 [compat]
-Arrow = "2.8.0"
+Arrow = "2.8.0, 3"
 ArrowTypes = "2.2"
 Parsers = "2.8.11, 3"
 PrecompileTools = "1"
