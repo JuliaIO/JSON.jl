@@ -105,6 +105,15 @@ function exercise_parse_entrypoints()::Nothing
     checked(JSON.parse(ARRAY_JSON, Vector{Int}) == [1, 2, 3], "typed array parse failed")
     checked(JSON.parse("{\"score\":7}", Dict{String,Int}) == Dict("score" => 7),
         "typed dictionary parse failed")
+    nested_dict = JSON.parse("{\"outer\":{\"inner\":7}}", Dict{String,Any}; dicttype=Dict{String,Any})
+    checked(nested_dict["outer"] isa Dict{String,Any}, "dicttype trim parse failed")
+    nested_inner = (nested_dict["outer"]::Dict{String,Any})["inner"]
+    checked(nested_inner isa Int && (nested_inner::Int) == 7, "dicttype nested value failed")
+    nested_lazy = JSON.parse(JSON.lazy("{\"outer\":{\"inner\":9}}"), Dict{String,Any};
+        dicttype=Dict{String,Any}, error_context=false)
+    checked(nested_lazy["outer"] isa Dict{String,Any}, "dicttype lazy trim parse failed")
+    nested_lazy_inner = (nested_lazy["outer"]::Dict{String,Any})["inner"]
+    checked(nested_lazy_inner isa Int && (nested_lazy_inner::Int) == 9, "dicttype lazy nested value failed")
     checked(JSON.parse("[7,\"Ada\"]", Tuple{Int,String}) == (7, "Ada"), "typed tuple parse failed")
     checked(JSON.parse("[]", Tuple{}) == (), "empty tuple parse failed")
     checked(JSON.parse("{\"a\":7,\"b\":\"Ada\"}", Tuple{Int,String}) == (7, "Ada"), "object tuple parse failed")
@@ -317,6 +326,11 @@ function exercise_write_entrypoints()::Nothing
     checked(
         JSON.json(Dates.DateTime(2026, 1, 1)) == "\"2026-01-01T00:00:00\"",
         "zero-millisecond DateTime write failed",
+    )
+    checked(
+        JSON.json((; html = "</script>&\u2028"); escape_html = true) ==
+        "{\"html\":\"\\u003c/script\\u003e\\u0026\\u2028\"}",
+        "escape_html write failed",
     )
     return nothing
 end
