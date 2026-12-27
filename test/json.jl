@@ -155,6 +155,18 @@ struct FloatRationalStyle <: JSON.JSONStyle end
 JSON.lower(::FloatRationalStyle, x::Rational) = float(x)
 JSON.applyany(::ClosedStyle, f, k, v) = throw(ArgumentError("closed"))
 
+# An IO that records the size of each write the JSON writer hands it.
+struct WriteSizes <: IO
+    bytes::Vector{UInt8}
+    sizes::Vector{Int}
+end
+Base.write(io::WriteSizes, b::UInt8) = (push!(io.bytes, b); push!(io.sizes, 1); 1)
+function Base.unsafe_write(io::WriteSizes, p::Ptr{UInt8}, n::UInt)
+    append!(io.bytes, unsafe_wrap(Array, p, n))
+    push!(io.sizes, Int(n))
+    return Int(n)
+end
+
 @testset "JSON.json" begin
 
 @testset "Basics" begin
@@ -758,6 +770,31 @@ end
         end
     end
 
+    @testset "Delimiters at the end of a write buffer" begin
+        # '[' and 'true' exactly fill the buffer, so the buffer is flushed
+        # before the separator after 'true' is written.
+        io = IOBuffer()
+        JSON.json(io, [true]; bufsize=5)
+        @test String(take!(io)) == "[true]"
+
+        rows = [(name="λ", active=true), (name="a\n\"", active=false)]
+        for opts in ((;), (; pretty=2), (; jsonlines=true)), bufsize in 1:16
+            JSON.json(io, rows; opts..., bufsize)
+            @test take!(io) == JSON.json(Vector{UInt8}, rows; opts...)
+        end
+    end
+
+    @testset "Streaming keeps the write buffer near bufsize" begin
+        # Values of irregular length often end exactly at the end of the buffer.
+        values = [isodd(i) ? i : string(i) for i in 1:20_000]
+        for opts in ((;), (; pretty=2), (; jsonlines=true))
+            io = WriteSizes(UInt8[], Int[])
+            JSON.json(io, values; opts..., bufsize=64)
+            @test io.bytes == JSON.json(Vector{UInt8}, values; opts...)
+            @test maximum(io.sizes) <= 2 * 64
+        end
+    end
+
     @testset "Edge cases and error conditions" begin
         # Test with minimal buffer size
         simple_data = Dict("key" => "value")
@@ -1242,6 +1279,42 @@ StructUtils.lower(::JSON.JSONStyle, x::SkipRow) = x.id < 0 ? JSON.Omit() : x
     n = JSON.json_into!(out, 1, rows; pretty=true, omit_null=true)
     @test String(out[1:n-1]) == JSON.json(rows; pretty=true, omit_null=true)
     @test_throws ArgumentError JSON.json_into!(out, 1, JSON.Omit())
+end
+
+@testset "escape_html option" begin
+    dangerous = "</script><img src=x onerror=alert(1)>&a\u2028b\u2029c"
+    # Default leaves HTML characters unescaped.
+    @test JSON.json(dangerous) == "\"</script><img src=x onerror=alert(1)>&a\u2028b\u2029c\""
+    # escape_html=true escapes <, >, &, U+2028, and U+2029 in both keys and values.
+    escaped_str = JSON.json(dangerous; escape_html=true)
+    @test escaped_str == "\"\\u003c/script\\u003e\\u003cimg src=x onerror=alert(1)\\u003e\\u0026a\\u2028b\\u2029c\""
+    @test JSON.parse(escaped_str) == dangerous
+
+    obj = Dict("<key&>" => "</script>\u2028\u2029", "plain" => "hello")
+    encoded = JSON.json(obj; escape_html=true)
+    @test !occursin('<', encoded) && !occursin('>', encoded) && !occursin('&', encoded)
+    @test !occursin('\u2028', encoded) && !occursin('\u2029', encoded)
+    @test JSON.parse(encoded) == obj
+
+    # Works with structs, IO streaming, json_into!, Vector{UInt8}, and jsonlines.
+    io = IOBuffer()
+    JSON.json(io, [(; html = "<b>a & b</b>")]; jsonlines=true, escape_html=true)
+    @test String(take!(io)) == "{\"html\":\"\\u003cb\\u003ea \\u0026 b\\u003c/b\\u003e\"}\n"
+    buf = Vector{UInt8}(undef, 8)
+    n = JSON.json_into!(buf, 1, (; s = "<>&"); escape_html=true)
+    @test String(buf[1:n-1]) == "{\"s\":\"\\u003c\\u003e\\u0026\"}"
+    @test String(JSON.json(Vector{UInt8}, "<&>"; escape_html=true)) == "\"\\u003c\\u0026\\u003e\""
+    for s in ("", "\n\t\"\\", "€—", "\u2028a\u2029", "a\u2028\u2029b", "\u2028"^20)
+        data = Dict(s => s)
+        JSON.json(io, data; escape_html=true, bufsize=1)
+        output = String(take!(io))
+        @test output == JSON.json(data; escape_html=true)
+        @test JSON.parse(output) == data
+    end
+    # Non-U+2028/2029 3-byte UTF-8 sequences starting with 0xe2 (e.g. '€' = E2 82 AC, '—' = E2 80 94) stay intact.
+    utf8_mix = "€—\u2028\u2029<"
+    @test JSON.json(utf8_mix; escape_html=true) == "\"€—\\u2028\\u2029\\u003c\""
+    @test JSON.parse(JSON.json(utf8_mix; escape_html=true)) == utf8_mix
 end
 
 end # @testset "JSON.json"

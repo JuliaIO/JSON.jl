@@ -273,10 +273,10 @@ function _withparsecontext(f::F, root::LazyValue, context::_ErrorContext) where 
     end
 end
 
-function _parsecontext(x, ::Type{T}, dicttype, null, style) where {T}
+function _parsecontext(x, ::Type{T}, ::Type{O}, null, style) where {T,O}
     context = _ErrorContext(x)
     return _withparsecontext(x, context) do
-        _parse(x, T, dicttype, null, _contextstyle(style, context))
+        _parse(x, T, O, null, _contextstyle(style, context))
     end
 end
 
@@ -383,13 +383,15 @@ _withoutcontext(kw) = Base.structdiff(values(kw), NamedTuple{(:error_context,)})
 
 # Buffer customization stays at the StructUtils style/make/lift boundary;
 # a parse method specialized on LazyValue applies to direct LazyValue inputs.
-function parse(buf::Union{AbstractVector{UInt8},AbstractString}, ::Type{T}=Any;
+# Inlining preserves literal keyword types such as `dicttype=Dict{String,Any}`
+# through `Core.kwcall` in `juliac --trim=safe` builds.
+@inline function parse(buf::Union{AbstractVector{UInt8},AbstractString}, ::Type{T}=Any;
     dicttype::Type{O}=DEFAULT_OBJECT_TYPE, null=nothing, style::StructStyle=StructUtils.DefaultStyle(),
     unknown_fields::Symbol=:ignore, kw...) where {T,O}
     error_context = _errorcontext(kw)
     x = lazy(buf; _withoutcontext(kw)...)
     st = jsonreadstyle(T, O, null, style, unknown_fields)
-    return error_context ? _parsecontext(x, T, dicttype, null, st) : _parse(x, T, dicttype, null, st)
+    return error_context ? _parsecontext(x, T, O, null, st) : _parse(x, T, O, null, st)
 end
 
 @inline function parse!(buf::Union{AbstractVector{UInt8},AbstractString}, x::T;
@@ -401,13 +403,13 @@ end
     return error_context ? _parsecontext!(source, x, st) : _parse!(source, x, st)
 end
 
-function parse(x::LazyValue, ::Type{T}=Any;
+@inline function parse(x::LazyValue, ::Type{T}=Any;
     dicttype::Type{O}=DEFAULT_OBJECT_TYPE, null=nothing, style::StructStyle=StructUtils.DefaultStyle(),
     unknown_fields::Symbol=:ignore, kw...) where {T,O}
     error_context = _errorcontext(kw)
     isempty(_withoutcontext(kw)) || Base.kwerr(values(kw), parse, x, T)
     st = jsonreadstyle(T, O, null, style, unknown_fields)
-    return error_context ? _parsecontext(x, T, dicttype, null, st) : _parse(x, T, dicttype, null, st)
+    return error_context ? _parsecontext(x, T, O, null, st) : _parse(x, T, O, null, st)
 end
 
 function _parse(x::LazyValue, ::Type{T}, dicttype::Type{O}, null, style::StructStyle) where {T,O}
@@ -462,24 +464,81 @@ function checkendpos(x::LazyValue, ::Type{T}, pos::Int) where {T}
     return nothing
 end
 
-# builds an Object from parsed key-value pairs: a new key is appended after the
-# latest leaf node. Once the object has 5 keys, a set tracks the keys seen so far;
-# the first repeated key after that builds a table of each key's node, so repeated
-# keys are overwritten without scanning the list
+# Append new keys in order and overwrite duplicates in place. Untyped
+# objects can reuse a prefix of the previous object's keys. Parsed objects
+# contain each key once, so a matching prefix needs no duplicate checks.
 mutable struct ObjectClosure{K,V,T}
     root::Object{K,V}
     obj::Object{K,V}
-    keys::Union{Nothing,Set{K}}
+    keys::Union{Nothing,Set{K},Object{K,V}} # duplicate index or next matching template node
     nodes::Union{Nothing,Dict{K,Object{K,V}}}
     count::Int
     ctx::T # the null value/diagnostic context of an untyped parse, or a typed style
 end
 
-ObjectClosure(obj::Object{K,V}, ctx::T) where {K,V,T} = ObjectClosure{K,V,T}(obj, obj, nothing, nothing, 0, ctx)
+ObjectClosure(obj::Object{K,V}, ctx::T, template=nothing) where {K,V,T} =
+    ObjectClosure{K,V,T}(obj, obj, template, nothing, 0, ctx)
+
+# Compare short, unescaped keys without a call to memcmp.
+@inline function samebytes(k::PtrString, s::String)
+    n = k.len
+    n == sizeof(s) || return false
+    GC.@preserve s begin
+        p = pointer(s)
+        for i = 1:n
+            unsafe_load(k.ptr, i) == unsafe_load(p, i) || return false
+        end
+    end
+    return true
+end
+
+# Match consecutive keys only. Return the match flag and key separately
+# so the recursive value callback has one concrete type.
+@inline function followtemplate!(oc::ObjectClosure{K,V}, k, v) where {K,V}
+    # only an object or array value uses a template
+    container = gettype(v) == JSONTypes.OBJECT || gettype(v) == JSONTypes.ARRAY
+    t = oc.keys
+    if t isa Object{K,V}
+        if k isa PtrString && !k.escaped && samebytes(k, _k(t)::K)
+            ch = _ch(t)
+            oc.keys = ch isa Object{K,V} ? ch : nothing
+            return true, _k(t)::K, Template(container ? _v(t) : nothing)
+        end
+        oc.keys = nothing
+    end
+    # In a map of records, the previous value may have the same shape.
+    last = oc.obj
+    return false, "", Template(container && last !== oc.root ? _v(last) : nothing)
+end
+
+# Materialize unmatched keys in the value callback, while applyobject
+# still preserves the input buffer.
+@inline function addkey!(oc::ObjectClosure{K,V}, k, follows::Bool, key::String, val) where {K,V}
+    follows || return insert_or_overwrite!(oc, _objectkey(oc.ctx, K, k), val)
+    oc.count += 1
+    oc.obj = Object{K,V}(oc.obj, key, val)
+    return
+end
+
+# After five keys, the first unmatched insertion needs an index of all
+# existing keys, including any prefix appended without duplicate checks.
+@noinline function indexkeys!(oc::ObjectClosure{K,V}) where {K,V}
+    keys = sizehint!(Set{K}(), max(16, oc.count))
+    node = _ch(oc.root)
+    while node isa Object{K,V}
+        push!(keys, _k(node)::K)
+        node = _ch(node)
+    end
+    oc.keys = keys
+    return keys
+end
 
 @inline function insert_or_overwrite!(oc::ObjectClosure{K,V}, key, val) where {K,V}
     # Scan at most four entries before allocating a hash table for larger objects.
-    keys = oc.keys
+    keys = oc.keys::Union{Nothing,Set{K}}
+    if keys === nothing && oc.count >= 5
+        keys = indexkeys!(oc)
+    end
     if keys === nothing
         node = find_node_by_key(oc.root, key)
         if node !== nothing
@@ -487,16 +546,6 @@ ObjectClosure(obj::Object{K,V}, ctx::T) where {K,V,T} = ObjectClosure{K,V,T}(obj
             return
         end
         oc.count += 1
-        if oc.count == 5
-            keys = sizehint!(Set{K}(), 16)
-            node = _ch(oc.root)
-            while node isa Object{K,V}
-                push!(keys, _k(node)::K)
-                node = _ch(node)
-            end
-            push!(keys, key)
-            oc.keys = keys
-        end
     elseif _in!(key, keys)
         setfield!(nodeforkey!(oc, key), :value, convert(V, val))
         return
@@ -536,15 +585,6 @@ function appendclosure(obj::Object{K,V}, ctx) where {K,V}
         oc.obj = _ch(oc.obj)::Object{K,V}
         oc.count += 1
     end
-    if oc.count >= 5
-        keys = sizehint!(Set{K}(), oc.count)
-        node = _ch(obj)
-        while node isa Object{K,V}
-            push!(keys, _k(node)::K)
-            node = _ch(node)
-        end
-        oc.keys = keys
-    end
     return oc
 end
 
@@ -555,6 +595,11 @@ _objectkey(st::StructStyle, ::Type{K}, k) where {K} = StructUtils.liftkey(st, K,
 _directvalues(ctx) = !(ctx isa StructStyle) || ctx isa _DirectReadStyle
 
 function (oc::ObjectClosure{K,V})(k, v) where {K,V}
+    if V === Any && !(oc.ctx isa StructStyle)
+        # A single recursive call keeps the callback and LazyValue unboxed.
+        follows, key, template = followtemplate!(oc, k, v)
+        return applyvalue(val -> addkey!(oc, k, follows, key, val), v, oc.ctx, template)
+    end
     # a custom style's hooks give values of any type, and handing one to the callback below
     # would be a dynamic call, which `juliac --trim` can't compile
     V === Any && _directvalues(oc.ctx) &&
@@ -564,12 +609,34 @@ function (oc::ObjectClosure{K,V})(k, v) where {K,V}
     return pos
 end
 
+# Keep the argument type constant as nested objects and arrays alternate.
+# A template is a previous value whose keys may be shared by this value.
+struct Template
+    value::Any
+end
+
+# Only parsed containers are templates. A caller-supplied null replacement
+# can itself be an Object with repeated keys or an uninitialized vector.
+@inline function templatenode(t::Template, ctx)
+    v = t.value
+    v isa Object{String,Any} && v !== _untypednull(ctx) || return nothing
+    node = _ch(v)
+    return node isa Object{String,Any} ? node : nothing
+end
+
+# Use the preceding element, or the previous array's first element at index one.
+@inline elementtemplate(arr::Vector{Any}, first::Template, v::LazyValues) =
+    gettype(v) == JSONTypes.OBJECT || gettype(v) == JSONTypes.ARRAY ?
+        (isempty(arr) ? first : Template(@inbounds arr[end])) : Template(nothing)
+
 # generic apply `f` to LazyValue, using default types to materialize, depending on type
-function applyvalue(f, x::LazyValues, null)
+applyvalue(f, x::LazyValues, null) = applyvalue(f, x, null, Template(nothing))
+
+function applyvalue(f, x::LazyValues, null, template::Template)
     type = gettype(x)
     if type == JSONTypes.OBJECT
         obj = Object{String,Any}()
-        pos = applyobject(ObjectClosure(obj, null), x, _contextof(null))
+        pos = applyobject(ObjectClosure(obj, null, templatenode(template, null)), x, _contextof(null))
         f(obj)
         return pos
     elseif type == JSONTypes.ARRAY
@@ -577,7 +644,9 @@ function applyvalue(f, x::LazyValues, null)
         # a reallocation in many cases
         arr = Vector{Any}(undef, 16)
         resize!(arr, 0)
-        pos = applyarray((_, v) -> applyvalue(val -> push!(arr, val), v, null), x, _contextof(null))
+        t = template.value
+        first = Template(t isa Vector{Any} && t !== _untypednull(null) && !isempty(t) ? @inbounds(t[1]) : nothing)
+        pos = applyarray((_, v) -> applyvalue(val -> push!(arr, val), v, null, elementtemplate(arr, first, v)), x, _contextof(null))
         f(arr)
         return pos
     elseif type == JSONTypes.STRING
