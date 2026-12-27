@@ -553,6 +553,18 @@ end
     @test JSON.parse("\"\\ud800\\u0041\"") == "\ud800A"
     @test JSON.parse("\"\\ud800\\ud800\"") == "\ud800\ud800"
     @test JSON.parse("\"\\udc00\\ud800\\udc00\"") == "\udc00\U10000"
+    # escapes at each offset of the 8-byte words that unescaping copies, next to the string's end,
+    # and as the whole string; String and byte-vector input
+    for n in 0:17, (esc, dec) in ("\\n" => "\n", "\\\"" => "\"", "\\\\" => "\\", "\\u00e9" => "é",
+                                  "\\uD83D\\uDE00" => "😀", "\\ud800" => "\ud800")
+        a, b = "a"^n, "é"^(n % 5)
+        for (s, x) in ("\"$a$esc$b\"" => "$a$dec$b", "[\"$esc$a\",\"$a$esc\"]" => ["$dec$a", "$a$dec"],
+                       "{\"$a$esc\":\"$esc$esc$a\"}" => Dict("$a$dec" => "$dec$dec$a"))
+            @test JSON.parse(s) == x
+            @test JSON.parse(Vector{UInt8}(s)) == x
+        end
+    end
+    @test_throws ArgumentError JSON.parse("[\"" * "a"^9 * "\\x" * "a"^9 * "\"]")
     x = JSON.parse("\"\\u0061\"")
     @test x == "a"
     x = JSON.parse("\"\\u2028\"")
@@ -754,6 +766,19 @@ end
         x = JSON.parse("170141183460469231731687303715884105728")
         @test x isa BigInt && x == 170141183460469231731687303715884105728
         @test JSON.parse("170141183460469231731687303715884105728") !== x
+        # 19 digits fit in UInt64 but may overflow Int64. Longer runs can wrap to small values.
+        for n in 17:20, sign in ("", "-"), d in ("1", "9")
+            s = sign * d^n
+            want = parse(BigInt, s)
+            got = JSON.parse(s)
+            @test got == want && got isa (typemin(Int64) <= want <= typemax(Int64) ? Int64 : BigInt)
+            @test only(JSON.parse("[$s]", Vector{Int128})) == want
+            @test JSON.parse(s * ".0", Int128) == want
+        end
+        for n in (big(2)^64, big(2)^64 + 1), sign in (1, -1)
+            @test JSON.parse(string(sign * n)) == sign * n
+            @test JSON.parse(string(sign * n, ".0"), Int128) == sign * n
+        end
         # long integers convert through GMP, whose conversion is subquadratic
         for n in (1999, 2000, 2001, 2002, 5000), sign in ("", "-")
             s = sign * "1" * "7"^(n - 1)
