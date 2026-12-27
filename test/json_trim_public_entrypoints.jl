@@ -67,6 +67,8 @@ JSON.applyany(::TrimJSONStyle, f, key, @nospecialize(value)) =
 function exercise_nested_any()::Nothing
     checked(JSON.json(Dict(2 => 20, 10 => 100)) == "{\"10\":100,\"2\":20}", "numeric key sorting failed")
     text = "{\"a\":[1,\"x\",null,{\"b\":[true,1.5]}]}"
+    checked(JSON.isvalidjson(text), "nested validation failed")
+    checked(!JSON.isvalidjson("{\"a\":[{\"b\":[1,]}]}"), "accepted a nested trailing comma")
     object = JSON.parse(text, JSON.Object{String,Any})
     checked(JSON.json(object; style=TrimJSONStyle()) == text, "nested Object write failed")
     dict = JSON.parse(text, Dict{String,Any})
