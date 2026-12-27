@@ -639,9 +639,6 @@ end
     return pos + n
 end
 
-# the overflow-checked digit loop adds digits as a negative number, so typemin(Int64) fits
-const INT64_MIN_DIV10 = div(typemin(Int64), 10)
-const INT64_MIN_LASTDIGIT = -rem(typemin(Int64), 10)
 # the number of leading ASCII digits among the 8 bytes of `w`, first byte in the low bits:
 # `x` maps '0'-'9' to 0-9, and adding 0x76 sets a byte's high bit exactly when it is 10 or
 # more (masking the high bit first keeps carries inside each byte)
@@ -687,34 +684,20 @@ end
         pos += 1
         pos <= len && UInt8('0') <= getbyte(buf, pos) <= UInt8('9') && return startpos, false, val, false
     elseif UInt8('1') <= b <= UInt8('9')
-        # Add digits as a positive number, one multiply-add per digit after the first.
-        # 18 digits always fit in an Int64; a longer run is re-added below with overflow checks.
+        # Any 19 decimal digits fit in UInt64. With no leading zero, a longer
+        # run always overflows Int64, so its wrapped magnitude is never used.
         first = pos
-        n = Int64(b - UInt8('0'))
+        n = UInt64(b - UInt8('0'))
         pos += 1
         while pos <= len
-            # a byte below '0' wraps around, so one comparison checks both bounds
             digit = UInt64(getbyte(buf, pos)) - UInt64('0')
             digit <= 9 || break
-            n = Int64(10) * n + (digit % Int64)
+            n = UInt64(10) * n + digit
             pos += 1
         end
-        if pos - first > 18
-            val = Int64(0)
-            for p = first:pos-1
-                d = Int64(getbyte(buf, p) - UInt8('0'))
-                if val < INT64_MIN_DIV10 || (val == INT64_MIN_DIV10 && d > INT64_MIN_LASTDIGIT)
-                    overflow = true
-                    break
-                end
-                val = Int64(10) * val - d
-            end
-            if !isneg
-                val == typemin(Int64) ? (overflow = true) : (val = -val)
-            end
-        else
-            val = isneg ? -n : n
-        end
+        # The magnitude of typemin(Int64) is one larger than typemax(Int64).
+        overflow = pos - first > 19 || n > UInt64(typemax(Int64)) + isneg
+        val = (isneg ? -n : n) % Int64
     else
         return startpos, false, val, false
     end
