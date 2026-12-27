@@ -494,11 +494,6 @@ end
 
 StructUtils.lowerkey(::JSONStyle, s::AbstractString) = s
 StructUtils.lowerkey(::JSONStyle, sym::Symbol) = String(sym)
-# StructUtils supplies a cached string for generated field names. Custom
-# styles still lower Symbol keys through their own lowerkey method.
-if isdefined(StructUtils, :lowerfieldname)
-    StructUtils.lowerfieldname(::JSONWriteStyle, ::Symbol, str::String) = str
-end
 # Array indices also pass through this hook. Convert numeric object keys only
 # when writing or sorting them, so discarded array indices do not allocate.
 StructUtils.lowerkey(::JSONStyle, s::Real) = s
@@ -799,6 +794,34 @@ macro checkn(n, force_resize=false)
     end)
 end
 
+# StructUtils visitors must see a string equal to the original field name.
+# Keep the quoted, escaped key and colon alongside it for the compact writer.
+struct FieldName <: AbstractString
+    name::String
+    encoded::String
+end
+Base.ncodeunits(s::FieldName) = ncodeunits(s.name)
+Base.codeunit(::FieldName) = UInt8
+Base.codeunit(s::FieldName, i::Integer) = codeunit(s.name, i)
+Base.isvalid(s::FieldName, i::Int) = isvalid(s.name, i)
+Base.iterate(s::FieldName, i::Int=1) = iterate(s.name, i)
+Base.String(s::FieldName) = s.name
+
+@inline function _writekey(buf, pos, key::FieldName, io, bufsize)
+    bytes = key.encoded
+    n = sizeof(bytes)
+    @checkn n
+    GC.@preserve buf bytes unsafe_copyto!(pointer(buf, pos), pointer(bytes), n)
+    return pos + n
+end
+
+@inline function _writekey(buf, pos, key, io, bufsize)
+    pos = _string(buf, pos, checkkey(key), io, bufsize)
+    @checkn 1
+    buf[pos] = UInt8(':')
+    return pos + 1
+end
+
 # A flat object has no mutable descendants to track for circular references.
 # Limit specialization to short records. The estimate affects allocation only,
 # never the bounds checks in the writers.
@@ -854,10 +877,7 @@ end
     io, bufsize = nothing, 0
     @checkn 1
     buf[pos] = pos == f.start ? UInt8('{') : UInt8(',')
-    pos = _string(buf, pos + 1, checkkey(key), io, bufsize)
-    @checkn 1
-    buf[pos] = UInt8(':')
-    pos += 1
+    pos = _writekey(buf, pos + 1, key, io, bufsize)
     if value === f.parent && ismutabletype(typeof(value))
         pos = _null(buf, pos, io, bufsize)
     elseif value isa Union{Float32,Float64}
@@ -1206,6 +1226,32 @@ function _string(buf, pos, x::AbstractString, io, bufsize)
     end
     @inbounds buf[pos] = UInt8('"')
     return pos + 1
+end
+
+if isdefined(StructUtils, :lowerfieldname)
+    function _encodedname(name::Symbol)
+        str = String(name)
+        buf = Vector{UInt8}(undef, escapelength(str) + 3)
+        pos = _string(buf, 1, str, nothing, 0)
+        buf[pos] = UInt8(':')
+        return FieldName(str, String(buf))
+    end
+
+    # Only the compact writer carries the record type. StructUtils passes
+    # the unrenamed field as a literal symbol, so the lookup folds to a
+    # constant. Other names and the general writer use its cached string.
+    @generated function StructUtils.lowerfieldname(::JSONWriteStyle{T}, name::Symbol, str::String) where {T}
+        _is_flat_type(T) || return :str
+        expr = :str
+        for field in reverse(fieldnames(T))
+            key = _encodedname(field)
+            expr = :(name === $(QuoteNode(field)) ? $(QuoteNode(key)) : $expr)
+        end
+        return quote
+            Base.@_inline_meta
+            $expr
+        end
+    end
 end
 
 """

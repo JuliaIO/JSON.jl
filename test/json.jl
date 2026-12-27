@@ -107,6 +107,47 @@ StructUtils.lowerkey(::UppercaseKeys, name::Symbol) = uppercase(String(name))
     end
 end
 
+@noarg mutable struct FieldOptions
+    absent::String
+    empty::String = ""
+    renamed::String = "ok" & (json=(name=:new_name,),)
+    hidden::Int = 2 & (json=(ignore=true,),)
+    count::Int = 2 & (json=(lower=x -> x + 1,),)
+end
+
+@testset "struct field names and object keys" begin
+    for name in ("", "ordinary", "café", "雪", "line\n\"\\\x01\x7f",
+                 "a\"β"^150)
+        key = Symbol(name)
+        record = NamedTuple{(key,)}((42,))
+        expected = "{" * JSON.json(name) * ":42}"
+        @test JSON.json(record) == expected
+        buf = UInt8[0xaa]
+        pos = JSON.json_into!(buf, 2, record)
+        @test buf[1] == 0xaa
+        @test String(buf[2:pos-1]) == expected
+        @test JSON.json(Dict(key => 42)) == expected
+        @test JSON.json(record; pretty=true) == "{\n  " * JSON.json(name) * ": 42\n}"
+        io = IOBuffer()
+        JSON.json(io, record; bufsize=1)
+        @test String(take!(io)) == expected
+        if isdefined(StructUtils, :lowerfieldname)
+            style = JSON.JSONWriteStyle{typeof(record)}()
+            field = StructUtils.lowerfieldname(style, key, name)
+            @test field == name
+            @test field.encoded == JSON.json(name) * ":"
+            @test StructUtils.lowerfieldname(JSON.JSONWriteStyle(), key, name) === name
+            @test JSON.json(field) == JSON.json(name)
+        end
+    end
+
+    row = FieldOptions()
+    @test JSON.json(row) == "{\"absent\":null,\"empty\":\"\",\"new_name\":\"ok\",\"count\":3}"
+    @test JSON.json(row; omit_null=true, omit_empty=true) == "{\"new_name\":\"ok\",\"count\":3}"
+    @test JSON.json(row; style=UppercaseKeys(), omit_null=true, omit_empty=true) ==
+        "{\"NEW_NAME\":\"ok\",\"COUNT\":3}"
+end
+
 @enum JsonFruit Apple Orange
 
 struct ClosedStyle <: JSON.JSONStyle end

@@ -286,6 +286,7 @@ function exercise_write_entrypoints()::Nothing
     checked(JSON.json(JSON.JSONText("{\"raw\":true}")) == "{\"raw\":true}", "JSONText write failed")
     checked(JSON.json(JSON.Null()) == "null", "JSON.Null write failed")
     checked(JSON.json(TrimCode("beta")) == "\"beta\"", "custom lower write failed")
+    checked(JSON.json((id=1, café="a")) == "{\"id\":1,\"café\":\"a\"}", "flat field names failed")
     nested = TrimNested(
         TrimRoot(TrimLeaf(1, "a"), [TrimLeaf(2, "b")], ["x"], nothing),
         Dict("n" => 1),

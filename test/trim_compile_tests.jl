@@ -20,10 +20,11 @@ function _prepare_trim_project(project_path::String, trim_project::String)::Noth
     original_project = Base.active_project()
     try
         Pkg.activate(trim_project)
-        # Preserve the loaded Parsers source, including unregistered checkouts.
+        # Exercise the same parser and field-name hooks as the test process.
         Pkg.develop([
             Pkg.PackageSpec(path = project_path),
             Pkg.PackageSpec(path = pkgdir(JSON.Parsers)),
+            Pkg.PackageSpec(path = pkgdir(JSON.StructUtils)),
         ])
         Pkg.instantiate()
         @test realpath(Pkg.dependencies()[Base.PkgId(JSON.Parsers).uuid].source) ==
