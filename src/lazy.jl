@@ -551,40 +551,67 @@ Selectors._getindex(x::LazyValues, S::typeof(~), key::Colon) =
 const SIMPLEESCAPES = mapreduce(c -> UInt128(1) << UInt8(c), |, "\"\\/bfnrt")
 @inline ishexbyte(b) = UInt8('0') <= b <= UInt8('9') || UInt8('a') <= (b | 0x20) <= UInt8('f')
 
-# the position of the closing quote of a string whose first `\` is at `pos`. Validates each
-# escape (`\` and one of `"\/bfnrt`, or `\u` and four hex digits) and rejects raw control
-# characters. Kept out of `parsestring` so its loop stays small for strings without escapes;
-# one call scans the whole escaped remainder.
+# Mark quotes, backslashes and control bytes. A subtraction can borrow
+# into the next byte, so only the first marked byte is significant.
+@inline function stringstopbytes(w::UInt64)
+    q = w ⊻ 0x2222222222222222
+    s = w ⊻ 0x5c5c5c5c5c5c5c5c
+    # XOR with ASCII preserves each high bit, so one mask excludes non-ASCII bytes.
+    return ((q - 0x0101010101010101) | (s - 0x0101010101010101) |
+        (w - 0x2020202020202020)) & ~w & 0x8080808080808080
+end
+
+# Return the position of the next quote or backslash and whether it is a backslash.
+@inline function skipplainbytes(buf, pos, len)
+    if ENDIAN_BOM == 0x04030201
+        GC.@preserve buf while pos <= len - 7
+            mask = stringstopbytes(unsafe_load(Ptr{UInt64}(pointer(buf, pos))))
+            if mask != 0
+                pos += trailing_zeros(mask) >> 3
+                break
+            end
+            pos += 8
+        end
+    end
+    while pos <= len
+        b = getbyte(buf, pos)
+        b == UInt8('"') && return pos, false
+        b == UInt8('\\') && return pos, true
+        b <= 0x1f && invalid(InvalidChar, buf, pos, "string")
+        pos += 1
+    end
+    invalid(UnexpectedEOF, buf, pos, "string")
+end
+
+# Starting at a backslash, validate every escape and return the closing quote's
+# position. Keeping this separate leaves the plain-string path small.
 @noinline function escapedend(buf, pos::Int, len::Int)
     while true
-        pos > len && invalid(UnexpectedEOF, buf, pos, "string")
-        b = getbyte(buf, pos)
-        b == UInt8('"') && return pos
-        b <= UInt8(0x1F) && invalid(InvalidChar, buf, pos, "string")
-        if b == UInt8('\\')
-            # the escaped character and the closing quote
-            pos + 2 > len && invalid(UnexpectedEOF, buf, pos, "string")
-            b = getbyte(buf, pos + 1)
-            if b == UInt8('u')
-                if pos + 6 > len
-                    # no room for four hex digits and the closing quote: report the first bad byte
-                    for i = (pos + 2):(pos + 5)
-                        i > len && invalid(UnexpectedEOF, buf, i, "string")
-                        ishexbyte(getbyte(buf, i)) || invalid(InvalidEscape, buf, i, "string")
-                    end
-                    invalid(UnexpectedEOF, buf, len + 1, "string")
-                end
+        # the escaped character and the closing quote
+        pos > len - 2 && invalid(UnexpectedEOF, buf, pos, "string")
+        b = getbyte(buf, pos + 1)
+        if b == UInt8('u')
+            if pos > len - 6
+                # no room for four hex digits and the closing quote: report the first bad byte
                 for i = (pos + 2):(pos + 5)
+                    i > len && invalid(UnexpectedEOF, buf, i, "string")
                     ishexbyte(getbyte(buf, i)) || invalid(InvalidEscape, buf, i, "string")
                 end
-                pos += 6
-            else
-                (b < 0x80 && isodd(SIMPLEESCAPES >> b)) || invalid(InvalidEscape, buf, pos + 1, "string")
-                pos += 2
+                invalid(UnexpectedEOF, buf, len + 1, "string")
             end
+            for i = (pos + 2):(pos + 5)
+                ishexbyte(getbyte(buf, i)) || invalid(InvalidEscape, buf, i, "string")
+            end
+            pos += 6
         else
-            pos += 1
+            (b < 0x80 && isodd(SIMPLEESCAPES >> b)) || invalid(InvalidEscape, buf, pos + 1, "string")
+            pos += 2
         end
+        # The bounds checks above reserve one following byte. An adjacent
+        # escape can be validated immediately without another word scan.
+        getbyte(buf, pos) == UInt8('\\') && continue
+        pos, escaped = skipplainbytes(buf, pos, len)
+        escaped || return pos
     end
 end
 
@@ -598,29 +625,12 @@ end
 function parsestring(x::LazyValue)
     buf, pos = getbuf(x), getpos(x)
     len, b = getlength(buf), getbyte(buf, pos)
-    if b != UInt8('"')
-        error = ExpectedOpeningQuoteChar
-        @goto invalid
-    end
-    pos += 1
-    spos = pos
-    @nextbyte(false)
-    while b != UInt8('"')
-        # disallow raw control characters within a JSON string
-        b <= UInt8(0x1F) && invalid(InvalidChar, buf, pos, "string")
-        if b == UInt8('\\')
-            # escapes are validated here, not only when unescaping, so skipped values are too
-            pos = escapedend(buf, pos, len)
-            return PtrString(pointer(buf, spos), pos - spos, true), pos + 1
-        end
-        pos += 1
-        @nextbyte(false)
-    end
-    str = PtrString(pointer(buf, spos), pos - spos, false)
-    return str, pos + 1
-
-@label invalid
-    invalid(error, buf, pos, "string")
+    b == UInt8('"') || invalid(ExpectedOpeningQuoteChar, buf, pos, "string")
+    spos = pos + 1
+    pos, escaped = skipplainbytes(buf, spos, len)
+    # Validate escapes even when skipping this value.
+    escaped && (pos = escapedend(buf, pos, len))
+    return PtrString(pointer(buf, spos), pos - spos, escaped), pos + 1
 end
 
 # core JSON number parsing function
@@ -639,9 +649,6 @@ end
     return pos + n
 end
 
-# integer digits are accumulated as a negative number so typemin(Int64) fits
-const INT64_MIN_DIV10 = div(typemin(Int64), 10)
-const INT64_MIN_LASTDIGIT = -rem(typemin(Int64), 10)
 # the number of leading ASCII digits among the 8 bytes of `w`, first byte in the low bits:
 # `x` maps '0'-'9' to 0-9, and adding 0x76 sets a byte's high bit exactly when it is 10 or
 # more (masking the high bit first keeps carries inside each byte)
@@ -687,18 +694,20 @@ end
         pos += 1
         pos <= len && UInt8('0') <= getbyte(buf, pos) <= UInt8('9') && return startpos, false, val, false
     elseif UInt8('1') <= b <= UInt8('9')
-        while true
-            digit = Int64(b - UInt8('0'))
-            if val < INT64_MIN_DIV10 || (val == INT64_MIN_DIV10 && digit > INT64_MIN_LASTDIGIT)
-                overflow = true
-            else
-                val = Int64(10) * val - digit
-            end
+        # Any 19 decimal digits fit in UInt64. With no leading zero, a longer
+        # run always overflows Int64, so its wrapped magnitude is never used.
+        first = pos
+        n = UInt64(b - UInt8('0'))
+        pos += 1
+        while pos <= len
+            digit = UInt64(getbyte(buf, pos)) - UInt64('0')
+            digit <= 9 || break
+            n = UInt64(10) * n + digit
             pos += 1
-            pos > len && break
-            b = getbyte(buf, pos)
-            UInt8('0') <= b <= UInt8('9') || break
         end
+        # The magnitude of typemin(Int64) is one larger than typemax(Int64).
+        overflow = pos - first > 19 || n > UInt64(typemax(Int64)) + isneg
+        val = (isneg ? -n : n) % Int64
     else
         return startpos, false, val, false
     end
@@ -721,9 +730,6 @@ end
         while pos <= len && UInt8('0') <= getbyte(buf, pos) <= UInt8('9')
             pos += 1
         end
-    end
-    if !isneg
-        val == typemin(Int64) ? (overflow = true) : (val = -val)
     end
     return pos, isfloat, val, overflow
 end

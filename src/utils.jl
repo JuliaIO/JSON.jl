@@ -191,11 +191,20 @@ end
     return len + 4
 end
 
+# the high bit of each byte of the result is set where `w` holds a `\`; exact up to and
+# including the first such byte (a later byte can be flagged without holding one)
+@inline function backslashbytes(w::UInt64)
+    x = w ⊻ 0x5c5c5c5c5c5c5c5c
+    return (x - 0x0101010101010101) & ~x & 0x8080808080808080
+end
+
 # unsafe because we're not checking that src or dst are valid pointers
 # NOR are we checking that up to `n` bytes after dst are also valid to write to
 function unsafe_unescape_to_buffer(src::Ptr{UInt8}, n::Int, dst::Ptr{UInt8})
     len = 1
     i = 1
+    # the last position a whole word can start at (none on a big-endian machine)
+    last8 = ENDIAN_BOM == 0x04030201 ? n - 7 : 0
     while i <= n
         b = unsafe_load(src, i)
         if b == UInt8('\\')
@@ -222,6 +231,23 @@ function unsafe_unescape_to_buffer(src::Ptr{UInt8}, n::Int, dst::Ptr{UInt8})
             end
             b = reverseescapechar(b)
             b == 0x00 && invalid_escape(src, n)
+        elseif i <= last8
+            # Escapes shrink, so len <= i and the whole word fits in dst. Bytes
+            # from the first backslash on are overwritten or past the final length.
+            while i <= last8
+                w = unsafe_load(Ptr{UInt64}(src + (i - 1)))
+                unsafe_store!(Ptr{UInt64}(dst + (len - 1)), w)
+                mask = backslashbytes(w)
+                if mask != 0
+                    k = trailing_zeros(mask) >> 3
+                    i += k
+                    len += k
+                    break
+                end
+                i += 8
+                len += 8
+            end
+            continue
         end
         unsafe_store!(dst, b, len)
         len += 1
