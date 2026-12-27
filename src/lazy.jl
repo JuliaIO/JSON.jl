@@ -685,20 +685,18 @@ end
         pos += 1
         pos <= len && UInt8('0') <= getbyte(buf, pos) <= UInt8('9') && return startpos, false, val, false
     elseif UInt8('1') <= b <= UInt8('9')
-        # The digits add up as a positive number, one multiply-add each. 18 digits always
-        # fit in an Int64; a longer run is added up again below, checking for overflow.
+        # Add digits as a positive number, one multiply-add per digit after the first.
+        # 18 digits always fit in an Int64; a longer run is re-added below with overflow checks.
         first = pos
-        digit = UInt64(b - UInt8('0'))
-        n = Int64(0)
-        while true
-            n = Int64(10) * n + (digit % Int64)
-            pos += 1
-            pos > len && break
+        n = Int64(b - UInt8('0'))
+        pos += 1
+        while pos <= len
             # a byte below '0' wraps around, so one comparison checks both bounds
             digit = UInt64(getbyte(buf, pos)) - UInt64('0')
             digit <= 9 || break
+            n = Int64(10) * n + (digit % Int64)
+            pos += 1
         end
-        val = -n
         if pos - first > 18
             val = Int64(0)
             for p = first:pos-1
@@ -709,6 +707,11 @@ end
                 end
                 val = Int64(10) * val - d
             end
+            if !isneg
+                val == typemin(Int64) ? (overflow = true) : (val = -val)
+            end
+        else
+            val = isneg ? -n : n
         end
     else
         return startpos, false, val, false
@@ -732,9 +735,6 @@ end
         while pos <= len && UInt8('0') <= getbyte(buf, pos) <= UInt8('9')
             pos += 1
         end
-    end
-    if !isneg
-        val == typemin(Int64) ? (overflow = true) : (val = -val)
     end
     return pos, isfloat, val, overflow
 end
