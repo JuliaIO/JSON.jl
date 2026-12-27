@@ -1144,15 +1144,16 @@ end
 # `allownan` input and for invalid tokens, which it reports.
 @noinline skipnumber(x::LazyValues) = parsenumber(x)[2]
 
-# efficiently skip over a JSON value
-# for object/array/string/number, we pass no-op functions
-# and for bool/null, we just skip the appropriate number of bytes
+# Return the byte position after this value without materializing it.
+# Returning zero from a container callback makes the traversal skip each child.
+# Pass the default context explicitly because precompiled code can otherwise
+# make an extra call for every skipped array and object.
 function skip(x::LazyValues)
     T = gettype(x)
     if T == JSONTypes.OBJECT
-        return applyobject((k, v) -> 0, x)
+        return applyobject((k, v) -> 0, x, nothing)
     elseif T == JSONTypes.ARRAY
-        return applyarray((i, v) -> 0, x)
+        return applyarray((i, v) -> 0, x, nothing)
     elseif T == JSONTypes.STRING
         _, pos = parsestring(x)
         return pos
