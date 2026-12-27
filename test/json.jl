@@ -81,13 +81,6 @@ function Base.getindex(d::Issue447OrderedDict, key)
     throw(KeyError(key))
 end
 
-@enum JsonFruit Apple Orange
-
-struct ClosedStyle <: JSON.JSONStyle end
-struct FloatRationalStyle <: JSON.JSONStyle end
-JSON.lower(::FloatRationalStyle, x::Rational) = float(x)
-JSON.applyany(::ClosedStyle, f, k, v) = throw(ArgumentError("closed"))
-
 struct OneFieldWrite
     alpha::Int
 end
@@ -113,6 +106,13 @@ StructUtils.lowerkey(::UppercaseKeys, name::Symbol) = uppercase(String(name))
         @test @allocations(jsonfields(four)) <= @allocations(jsonfields(one))
     end
 end
+
+@enum JsonFruit Apple Orange
+
+struct ClosedStyle <: JSON.JSONStyle end
+struct FloatRationalStyle <: JSON.JSONStyle end
+JSON.lower(::FloatRationalStyle, x::Rational) = float(x)
+JSON.applyany(::ClosedStyle, f, k, v) = throw(ArgumentError("closed"))
 
 @testset "JSON.json" begin
 
