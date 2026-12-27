@@ -29,6 +29,8 @@ function _prepare_trim_project(project_path::String, trim_project::String)::Noth
         Pkg.instantiate()
         @test realpath(Pkg.dependencies()[Base.PkgId(JSON.Parsers).uuid].source) ==
               realpath(pkgdir(JSON.Parsers))
+        @test realpath(Pkg.dependencies()[Base.PkgId(JSON.StructUtils).uuid].source) ==
+              realpath(pkgdir(JSON.StructUtils))
     finally
         if original_project !== nothing
             Pkg.activate(dirname(original_project))

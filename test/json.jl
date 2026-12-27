@@ -81,17 +81,16 @@ function Base.getindex(d::Issue447OrderedDict, key)
     throw(KeyError(key))
 end
 
-struct OneFieldWrite
+# Mutable records use the cached string in the general writer.
+mutable struct OneFieldWrite
     alpha::Int
 end
-struct FourFieldWrite
+mutable struct FourFieldWrite
     alpha::Int
     beta::Int
     gamma::Int
     delta::Int
 end
-# An explicit option uses the general writer, including for flat records.
-jsonfields(x) = JSON.json(x; sort_keys=false)
 struct UppercaseKeys <: JSON.JSONStyle end
 StructUtils.lowerkey(::UppercaseKeys, name::Symbol) = uppercase(String(name))
 
@@ -101,9 +100,9 @@ StructUtils.lowerkey(::UppercaseKeys, name::Symbol) = uppercase(String(name))
     @test JSON.json(OneFieldWrite(1); style=UppercaseKeys()) == "{\"ALPHA\":1}"
     if isdefined(JSON.StructUtils, :lowerfieldname)
         one, four = OneFieldWrite(1), FourFieldWrite(1, 2, 3, 4)
-        jsonfields(one); jsonfields(four)
+        JSON.json(one); JSON.json(four)
         # Adding three fields must not allocate three more key strings.
-        @test @allocations(jsonfields(four)) <= @allocations(jsonfields(one))
+        @test @allocations(JSON.json(four)) <= @allocations(JSON.json(one))
     end
 end
 
@@ -116,12 +115,15 @@ end
 end
 
 @testset "struct field names and object keys" begin
-    for name in ("", "ordinary", "café", "雪", "line\n\"\\\x01\x7f",
+    for name in ("", "ordinary", "café", "雪", "line\n\"\\\x01\x7f", "<a&b>\u2028\u2029",
                  "a\"β"^150)
         key = Symbol(name)
         record = NamedTuple{(key,)}((42,))
         expected = "{" * JSON.json(name) * ":42}"
         @test JSON.json(record) == expected
+        @test JSON.json([record, record]) == "[$expected,$expected]"
+        @test JSON.json(record; escape_html=true) ==
+            "{" * JSON.json(name; escape_html=true) * ":42}"
         buf = UInt8[0xaa]
         pos = JSON.json_into!(buf, 2, record)
         @test buf[1] == 0xaa
@@ -136,6 +138,7 @@ end
             field = StructUtils.lowerfieldname(style, key, name)
             @test field == name
             @test field.encoded == JSON.json(name) * ":"
+            @test StructUtils.lowerfieldname(style, :other, "other") == "other"
             @test StructUtils.lowerfieldname(JSON.JSONWriteStyle(), key, name) === name
             @test JSON.json(field) == JSON.json(name)
         end
