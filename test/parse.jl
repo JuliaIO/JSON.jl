@@ -1242,6 +1242,14 @@ StructUtils.@tags struct Measurement
     elapsed::Float64 &(json=(lift=x -> Float64(x - 10_000_000_000_000_000_000),),)
     logweight::Float64 &(json=(lift=x -> Float64(log10(x)),),)
 end
+struct CountedFields <: AbstractDict{String,Any}
+    d::Dict{String,Any}
+end
+CountedFields() = CountedFields(Dict{String,Any}())
+Base.length(x::CountedFields) = length(x.d)
+Base.iterate(x::CountedFields, args...) = iterate(x.d, args...)
+Base.setindex!(x::CountedFields, v, k) = (x.d[k] = v)
+Base.convert(::Type{Int}, x::CountedFields) = length(x)
 struct PicosecondsToNanoseconds <: JSON.JSONStyle end
 StructUtils.lift(::PicosecondsToNanoseconds, ::Type{Int64}, x::Integer) = (Int64(div(x, 1000)), nothing)
 struct DoubleInts <: JSON.JSONStyle end
@@ -1267,6 +1275,8 @@ end
     # Subtract the time origin and take logs before narrowing to Float64.
     @test JSON.parse("""{"elapsed":10000000000000000001,"logweight":1e400}""", Measurement) == Measurement(1.0, 400.0)
     @test JSON.parse("10000000000000000000", Int64; style=PicosecondsToNanoseconds()) == 10_000_000_000_000_000
+    # a custom `dicttype` can convert to a scalar, from its actual contents
+    @test JSON.parse("{\"a\":1}", Int; dicttype=CountedFields) == 1
     # a custom style's `unknownfield` gets `String` keys, not pointers into the input
     st = UnknownKeys(Any[])
     JSON.parse("{\"a\":1,\"zz\":2}", OnlyA; style=st)
@@ -1396,6 +1406,8 @@ end
 
     # Type mismatches on default-style fixed scalars still validate syntax and raise MethodError.
     @test_throws MethodError JSON.parse("123", String)
+    err = try JSON.parse("1.25", String) catch e; e end
+    @test err isa MethodError && err.args[end] === 1.25
     @test_throws MethodError JSON.parse("{}", Int64)
     @test_throws MethodError JSON.parse("[]", Float64)
     @test_throws MethodError JSON.parse("{}", String)
