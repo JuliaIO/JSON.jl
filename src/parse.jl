@@ -462,30 +462,22 @@ function checkendpos(x::LazyValue, ::Type{T}, pos::Int) where {T}
     return nothing
 end
 
-# builds an Object from parsed key-value pairs: a new key is appended after the
-# latest leaf node. Once the object has 5 keys, a set tracks the keys seen so far;
-# the first repeated key after that builds a table of each key's node, so repeated
-# keys are overwritten without scanning the list.
-# An untyped parse can also follow a template (see `Template`), an object parsed just before
-# at the same place in the document. While each key is the template's next key, it
-# reuses the template's key `String` and is appended without a duplicate check (a parsed
-# object holds each key once, so a run of its keys in order has no repeats).
+# Append new keys in order and overwrite duplicates in place. Untyped
+# objects can reuse a prefix of the previous object's keys. Parsed objects
+# contain each key once, so a matching prefix needs no duplicate checks.
 mutable struct ObjectClosure{K,V,T}
     root::Object{K,V}
     obj::Object{K,V}
-    keys::Union{Nothing,Set{K}}
+    keys::Union{Nothing,Set{K},Object{K,V}} # duplicate index or next matching template node
     nodes::Union{Nothing,Dict{K,Object{K,V}}}
     count::Int
     ctx::T # the null value/diagnostic context of an untyped parse, or a typed style
-    # whether every key so far was the template's next key, and the template's next node
-    follows::Bool
-    template::Union{Nothing,Object{K,V}}
 end
 
-ObjectClosure(obj::Object{K,V}, ctx::T, template::Union{Nothing,Object{K,V}}=nothing) where {K,V,T} =
-    ObjectClosure{K,V,T}(obj, obj, nothing, nothing, 0, ctx, template !== nothing, template)
+ObjectClosure(obj::Object{K,V}, ctx::T, template=nothing) where {K,V,T} =
+    ObjectClosure{K,V,T}(obj, obj, template, nothing, 0, ctx)
 
-# whether an unescaped key holds the bytes of `s`; a loop rather than a `memcmp` call, as keys are short
+# Compare short, unescaped keys without a call to memcmp.
 @inline function samebytes(k::PtrString, s::String)
     n = k.len
     n == sizeof(s) || return false
@@ -498,30 +490,27 @@ ObjectClosure(obj::Object{K,V}, ctx::T, template::Union{Nothing,Object{K,V}}=not
     return true
 end
 
-# for a key of an untyped parse: whether it follows the template, and if so the template's key
-# `String` (otherwise `""`), and the template for its value: the template's value under the same
-# key, or for a key off the template, the value before it in this object
+# Match consecutive keys only. Return the match flag and key separately
+# so the recursive value callback has one concrete type.
 @inline function followtemplate!(oc::ObjectClosure{K,V}, k, v) where {K,V}
     # only an object or array value uses a template
     container = gettype(v) == JSONTypes.OBJECT || gettype(v) == JSONTypes.ARRAY
-    if oc.follows
-        t = oc.template
-        if t !== nothing && k isa PtrString && !k.escaped && samebytes(k, _k(t)::K)
+    t = oc.keys
+    if t isa Object{K,V}
+        if k isa PtrString && !k.escaped && samebytes(k, _k(t)::K)
             ch = _ch(t)
-            oc.template = ch isa Object{K,V} ? ch : nothing
+            oc.keys = ch isa Object{K,V} ? ch : nothing
             return true, _k(t)::K, Template(container ? _v(t) : nothing)
         end
-        endtemplate!(oc)
+        oc.keys = nothing
     end
-    # a key off the template: its value's template is the value before it in this object, as in
-    # a map from ids to records
+    # In a map of records, the previous value may have the same shape.
     last = oc.obj
     return false, "", Template(container && last !== oc.root ? _v(last) : nothing)
 end
 
-# adds key `k` (the template's `key` when it follows the template): appended when it follows the
-# template, otherwise checked for a repeat. The key String is made here, after the value, as
-# the closure that calls this runs once the value is parsed.
+# Materialize unmatched keys in the value callback, while applyobject
+# still preserves the input buffer.
 @inline function addkey!(oc::ObjectClosure{K,V}, k, follows::Bool, key::String, val) where {K,V}
     follows || return insert_or_overwrite!(oc, _objectkey(oc.ctx, K, k), val)
     oc.count += 1
@@ -529,26 +518,25 @@ end
     return
 end
 
-# stops following the template; from here on keys are checked as `insert_or_overwrite!` does,
-# with the set it would have built by now
-@noinline function endtemplate!(oc::ObjectClosure{K,V}) where {K,V}
-    oc.follows = false
-    oc.template = nothing
-    if oc.count >= 5
-        keys = sizehint!(Set{K}(), max(16, oc.count))
-        node = _ch(oc.root)
-        while node isa Object{K,V}
-            push!(keys, _k(node)::K)
-            node = _ch(node)
-        end
-        oc.keys = keys
+# After five keys, the first unmatched insertion needs an index of all
+# existing keys, including any prefix appended without duplicate checks.
+@noinline function indexkeys!(oc::ObjectClosure{K,V}) where {K,V}
+    keys = sizehint!(Set{K}(), max(16, oc.count))
+    node = _ch(oc.root)
+    while node isa Object{K,V}
+        push!(keys, _k(node)::K)
+        node = _ch(node)
     end
-    return
+    oc.keys = keys
+    return keys
 end
 
 @inline function insert_or_overwrite!(oc::ObjectClosure{K,V}, key, val) where {K,V}
     # Scan at most four entries before allocating a hash table for larger objects.
-    keys = oc.keys
+    keys = oc.keys::Union{Nothing,Set{K}}
+    if keys === nothing && oc.count >= 5
+        keys = indexkeys!(oc)
+    end
     if keys === nothing
         node = find_node_by_key(oc.root, key)
         if node !== nothing
@@ -556,16 +544,6 @@ end
             return
         end
         oc.count += 1
-        if oc.count == 5
-            keys = sizehint!(Set{K}(), 16)
-            node = _ch(oc.root)
-            while node isa Object{K,V}
-                push!(keys, _k(node)::K)
-                node = _ch(node)
-            end
-            push!(keys, key)
-            oc.keys = keys
-        end
     elseif _in!(key, keys)
         setfield!(nodeforkey!(oc, key), :value, convert(V, val))
         return
@@ -605,15 +583,6 @@ function appendclosure(obj::Object{K,V}, ctx) where {K,V}
         oc.obj = _ch(oc.obj)::Object{K,V}
         oc.count += 1
     end
-    if oc.count >= 5
-        keys = sizehint!(Set{K}(), oc.count)
-        node = _ch(obj)
-        while node isa Object{K,V}
-            push!(keys, _k(node)::K)
-            node = _ch(node)
-        end
-        oc.keys = keys
-    end
     return oc
 end
 
@@ -625,10 +594,7 @@ _directvalues(ctx) = !(ctx isa StructStyle) || ctx isa _DirectReadStyle
 
 function (oc::ObjectClosure{K,V})(k, v) where {K,V}
     if V === Any && !(oc.ctx isa StructStyle)
-        # an untyped parse. A single `applyvalue` call: a second one, with another closure type,
-        # made inference widen this recursion and box its arguments. The key `String` is made in
-        # the callback (`addkey!`): making it here enlarges this method's frame, which every key
-        # pays for.
+        # A single recursive call keeps the callback and LazyValue unboxed.
         follows, key, template = followtemplate!(oc, k, v)
         return applyvalue(val -> addkey!(oc, k, follows, key, val), v, oc.ctx, template)
     end
@@ -641,21 +607,22 @@ function (oc::ObjectClosure{K,V})(k, v) where {K,V}
     return pos
 end
 
-# The value parsed just before at the same place in a document of repeated shapes, or
-# `nothing`: for an element of an array, the element before it (for the first element, the
-# first element of the template array); for an object's value, the template object's value
-# under the same key, or for a key off the template, the value before it in the same object.
-# Only object and array values use one. An untyped parse reuses a template object's keys (see
-# `ObjectClosure`).
+# Keep the argument type constant as nested objects and arrays alternate.
+# A template is a previous value whose keys may be shared by this value.
 struct Template
     value::Any
 end
 
-# the first node of a template object
-templatenode(t::Template) = (v = t.value; v isa Object{String,Any} && (ch = _ch(v)) isa Object{String,Any} ? ch : nothing)
+# Only parsed containers are templates. A caller-supplied null replacement
+# can itself be an Object with repeated keys or an uninitialized vector.
+@inline function templatenode(t::Template, ctx)
+    v = t.value
+    v isa Object{String,Any} && v !== _untypednull(ctx) || return nothing
+    node = _ch(v)
+    return node isa Object{String,Any} ? node : nothing
+end
 
-# the template for an element of `arr` (the array being built): the element before it, or for
-# the first element, `first`. Only objects and arrays use one.
+# Use the preceding element, or the previous array's first element at index one.
 @inline elementtemplate(arr::Vector{Any}, first::Template, v::LazyValues) =
     gettype(v) == JSONTypes.OBJECT || gettype(v) == JSONTypes.ARRAY ?
         (isempty(arr) ? first : Template(@inbounds arr[end])) : Template(nothing)
@@ -667,7 +634,7 @@ function applyvalue(f, x::LazyValues, null, template::Template)
     type = gettype(x)
     if type == JSONTypes.OBJECT
         obj = Object{String,Any}()
-        pos = applyobject(ObjectClosure(obj, null, templatenode(template)), x, _contextof(null))
+        pos = applyobject(ObjectClosure(obj, null, templatenode(template, null)), x, _contextof(null))
         f(obj)
         return pos
     elseif type == JSONTypes.ARRAY
@@ -675,10 +642,8 @@ function applyvalue(f, x::LazyValues, null, template::Template)
         # a reallocation in many cases
         arr = Vector{Any}(undef, 16)
         resize!(arr, 0)
-        # each element's template is the element before it; the first element's is the first
-        # element of the template array
         t = template.value
-        first = Template(t isa Vector{Any} && !isempty(t) ? @inbounds(t[1]) : nothing)
+        first = Template(t isa Vector{Any} && t !== _untypednull(null) && !isempty(t) ? @inbounds(t[1]) : nothing)
         pos = applyarray((_, v) -> applyvalue(val -> push!(arr, val), v, null, elementtemplate(arr, first, v)), x, _contextof(null))
         f(arr)
         return pos

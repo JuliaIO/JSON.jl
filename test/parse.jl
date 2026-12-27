@@ -1174,6 +1174,16 @@ end
                            "x2" => JSON.Object("id" => 2, "tags" => [JSON.Object("t" => 2)]), "n" => 3, "x3" => JSON.Object("id" => 3))
     @test x == [JSON.Object("id" => 1, "name" => "a", "u" => JSON.Object("k" => [JSON.Object("z" => 1)])),
                 JSON.Object("id" => 2, "name" => "b", "u" => JSON.Object("k" => [JSON.Object("z" => 2)]))]
+    # Caller-supplied null replacements are not parsed records.
+    repeated = JSON.Object{String,Any}("a" => 1, "a" => 2)
+    uninitialized = Vector{Any}(undef, 1)
+    for error_context in (false, true)
+        result = JSON.parse("[null,{\"a\":3,\"a\":4}]"; null=repeated, error_context)
+        @test result[1] === repeated
+        @test collect(result[2]) == ["a" => 4]
+        result = JSON.parse("[null,[1,2]]"; null=uninitialized, error_context)
+        @test result[1] === uninitialized && result[2] == [1, 2]
+    end
     # keys that stop following the template: reordered, missing, extra, repeated (last value wins),
     # escaped, and more than the 5 keys after which a set tracks them
     ks = ["a", "b", "c", "d", "e", "f", "g"]
