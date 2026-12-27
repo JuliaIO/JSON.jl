@@ -551,64 +551,67 @@ Selectors._getindex(x::LazyValues, S::typeof(~), key::Colon) =
 const SIMPLEESCAPES = mapreduce(c -> UInt128(1) << UInt8(c), |, "\"\\/bfnrt")
 @inline ishexbyte(b) = UInt8('0') <= b <= UInt8('9') || UInt8('a') <= (b | 0x20) <= UInt8('f')
 
-# the high bit of each byte of the result is set where `w` holds a `"`, a `\` or a control
-# character (below 0x20): the bytes that end a run of plain string bytes. Exact up to and
-# including the first such byte; a later byte can be flagged without being one.
+# Mark quotes, backslashes and control bytes. A subtraction can borrow
+# into the next byte, so only the first marked byte is significant.
 @inline function stringstopbytes(w::UInt64)
     q = w ⊻ 0x2222222222222222
     s = w ⊻ 0x5c5c5c5c5c5c5c5c
-    return (((q - 0x0101010101010101) & ~q) | ((s - 0x0101010101010101) & ~s) |
-        ((w - 0x2020202020202020) & ~w)) & 0x8080808080808080
+    # XOR with ASCII preserves each high bit, so one mask excludes non-ASCII bytes.
+    return ((q - 0x0101010101010101) | (s - 0x0101010101010101) |
+        (w - 0x2020202020202020)) & ~w & 0x8080808080808080
 end
 
-# the first position at or after `pos` holding a `"`, `\` or control character, checking 8
-# bytes at a time while 8 remain; once fewer remain, the first position not yet checked
+# Return the position of the next quote or backslash and whether it is a backslash.
 @inline function skipplainbytes(buf, pos, len)
     if ENDIAN_BOM == 0x04030201
-        GC.@preserve buf while pos + 7 <= len
-            m = stringstopbytes(unsafe_load(Ptr{UInt64}(pointer(buf, pos))))
-            m == 0 || return pos + (trailing_zeros(m) >> 3)
+        GC.@preserve buf while pos <= len - 7
+            mask = stringstopbytes(unsafe_load(Ptr{UInt64}(pointer(buf, pos))))
+            if mask != 0
+                pos += trailing_zeros(mask) >> 3
+                break
+            end
             pos += 8
         end
     end
-    return pos
+    while pos <= len
+        b = getbyte(buf, pos)
+        b == UInt8('"') && return pos, false
+        b == UInt8('\\') && return pos, true
+        b <= 0x1f && invalid(InvalidChar, buf, pos, "string")
+        pos += 1
+    end
+    invalid(UnexpectedEOF, buf, pos, "string")
 end
 
-# the position of the closing quote of a string whose first `\` is at `pos`. Validates each
-# escape (`\` and one of `"\/bfnrt`, or `\u` and four hex digits) and rejects raw control
-# characters. Kept out of `parsestring` so its loop stays small for strings without escapes;
-# one call scans the whole escaped remainder.
+# Starting at a backslash, validate every escape and return the closing quote's
+# position. Keeping this separate leaves the plain-string path small.
 @noinline function escapedend(buf, pos::Int, len::Int)
     while true
-        pos = skipplainbytes(buf, pos, len)
-        pos > len && invalid(UnexpectedEOF, buf, pos, "string")
-        b = getbyte(buf, pos)
-        b == UInt8('"') && return pos
-        b <= UInt8(0x1F) && invalid(InvalidChar, buf, pos, "string")
-        if b == UInt8('\\')
-            # the escaped character and the closing quote
-            pos + 2 > len && invalid(UnexpectedEOF, buf, pos, "string")
-            b = getbyte(buf, pos + 1)
-            if b == UInt8('u')
-                if pos + 6 > len
-                    # no room for four hex digits and the closing quote: report the first bad byte
-                    for i = (pos + 2):(pos + 5)
-                        i > len && invalid(UnexpectedEOF, buf, i, "string")
-                        ishexbyte(getbyte(buf, i)) || invalid(InvalidEscape, buf, i, "string")
-                    end
-                    invalid(UnexpectedEOF, buf, len + 1, "string")
-                end
+        # the escaped character and the closing quote
+        pos > len - 2 && invalid(UnexpectedEOF, buf, pos, "string")
+        b = getbyte(buf, pos + 1)
+        if b == UInt8('u')
+            if pos > len - 6
+                # no room for four hex digits and the closing quote: report the first bad byte
                 for i = (pos + 2):(pos + 5)
+                    i > len && invalid(UnexpectedEOF, buf, i, "string")
                     ishexbyte(getbyte(buf, i)) || invalid(InvalidEscape, buf, i, "string")
                 end
-                pos += 6
-            else
-                (b < 0x80 && isodd(SIMPLEESCAPES >> b)) || invalid(InvalidEscape, buf, pos + 1, "string")
-                pos += 2
+                invalid(UnexpectedEOF, buf, len + 1, "string")
             end
+            for i = (pos + 2):(pos + 5)
+                ishexbyte(getbyte(buf, i)) || invalid(InvalidEscape, buf, i, "string")
+            end
+            pos += 6
         else
-            pos += 1
+            (b < 0x80 && isodd(SIMPLEESCAPES >> b)) || invalid(InvalidEscape, buf, pos + 1, "string")
+            pos += 2
         end
+        # The bounds checks above reserve one following byte. An adjacent
+        # escape can be validated immediately without another word scan.
+        getbyte(buf, pos) == UInt8('\\') && continue
+        pos, escaped = skipplainbytes(buf, pos, len)
+        escaped || return pos
     end
 end
 
@@ -622,30 +625,12 @@ end
 function parsestring(x::LazyValue)
     buf, pos = getbuf(x), getpos(x)
     len, b = getlength(buf), getbyte(buf, pos)
-    if b != UInt8('"')
-        error = ExpectedOpeningQuoteChar
-        @goto invalid
-    end
-    pos += 1
-    spos = pos
-    pos = skipplainbytes(buf, pos, len)
-    @nextbyte(false)
-    while b != UInt8('"')
-        # disallow raw control characters within a JSON string
-        b <= UInt8(0x1F) && invalid(InvalidChar, buf, pos, "string")
-        if b == UInt8('\\')
-            # escapes are validated here, not only when unescaping, so skipped values are too
-            pos = escapedend(buf, pos, len)
-            return PtrString(pointer(buf, spos), pos - spos, true), pos + 1
-        end
-        pos += 1
-        @nextbyte(false)
-    end
-    str = PtrString(pointer(buf, spos), pos - spos, false)
-    return str, pos + 1
-
-@label invalid
-    invalid(error, buf, pos, "string")
+    b == UInt8('"') || invalid(ExpectedOpeningQuoteChar, buf, pos, "string")
+    spos = pos + 1
+    pos, escaped = skipplainbytes(buf, spos, len)
+    # Validate escapes even when skipping this value.
+    escaped && (pos = escapedend(buf, pos, len))
+    return PtrString(pointer(buf, spos), pos - spos, escaped), pos + 1
 end
 
 # core JSON number parsing function

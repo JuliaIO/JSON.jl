@@ -468,6 +468,9 @@ end
     end
     @test JSON.isvalidjson(" [1] \n")
     @test JSON.isvalidjson("[\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u00e9\\uD834\\uDD1E\"]")
+    @test JSON.parse("\"" * "\\n\\u00e9\\t"^32 * "\"") == "\né\t"^32
+    @test !JSON.isvalidjson("\"" * "\\n"^16 * "\\u00e\"")
+    @test !JSON.isvalidjson("\"" * "\\t"^16 * "\\")
     # strings are scanned 8 bytes at a time: a closing quote, escape or control character at each
     # offset of a word and next to the end of the input; String, byte-vector and skipped values
     for n in 0:17, m in (0, 3, 9)
