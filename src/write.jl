@@ -807,15 +807,24 @@ Base.isvalid(s::FieldName, i::Int) = isvalid(s.name, i)
 Base.iterate(s::FieldName, i::Int=1) = iterate(s.name, i)
 Base.String(s::FieldName) = s.name
 
-@inline function _writekey(buf, pos, key::FieldName, io, bufsize)
+# Share the resize path across fields. Only the compact writer uses this
+# helper, so the buffer grows in memory without flushing to an IO stream.
+@noinline function _growkey!(buf, pos, n)
+    io, bufsize = nothing, 0
+    @checkn n
+    return nothing
+end
+
+@inline function _writekey(buf, pos, key::FieldName)
     bytes = key.encoded
     n = sizeof(bytes)
-    @checkn n
+    pos + n - 1 > length(buf) && _growkey!(buf, pos, n)
     GC.@preserve buf bytes unsafe_copyto!(pointer(buf, pos), pointer(bytes), n)
     return pos + n
 end
 
-@inline function _writekey(buf, pos, key, io, bufsize)
+@inline function _writekey(buf, pos, key)
+    io, bufsize = nothing, 0
     pos = _string(buf, pos, checkkey(key), io, bufsize)
     @checkn 1
     buf[pos] = UInt8(':')
@@ -877,7 +886,7 @@ end
     io, bufsize = nothing, 0
     @checkn 1
     buf[pos] = pos == f.start ? UInt8('{') : UInt8(',')
-    pos = _writekey(buf, pos + 1, key, io, bufsize)
+    pos = _writekey(buf, pos + 1, key)
     if value === f.parent && ismutabletype(typeof(value))
         pos = _null(buf, pos, io, bufsize)
     elseif value isa Union{Float32,Float64}
