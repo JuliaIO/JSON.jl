@@ -110,7 +110,7 @@ function exercise_parse_entrypoints()::Nothing
     nested_inner = (nested_dict["outer"]::Dict{String,Any})["inner"]
     checked(nested_inner isa Int && (nested_inner::Int) == 7, "dicttype nested value failed")
     nested_lazy = JSON.parse(JSON.lazy("{\"outer\":{\"inner\":9}}"), Dict{String,Any};
-        dicttype=Dict{String,Any}, error_context=false)
+        dicttype=Dict{String,Any}, error_context=true)
     checked(nested_lazy["outer"] isa Dict{String,Any}, "dicttype lazy trim parse failed")
     nested_lazy_inner = (nested_lazy["outer"]::Dict{String,Any})["inner"]
     checked(nested_lazy_inner isa Int && (nested_lazy_inner::Int) == 9, "dicttype lazy nested value failed")

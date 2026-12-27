@@ -60,6 +60,18 @@ separate from the destination buffer.
 
 [`JSON.json`](@ref) supports numerous keyword arguments to control how data is serialized:
 
+### Escaping HTML characters
+
+Use `escape_html=true` to write `<`, `>`, `&`, and the Unicode line and paragraph
+separators as JSON escapes in keys and string values. Parsing the result
+recovers the original text. Raw `JSONText` and custom spellings of non-finite
+numbers are still written verbatim.
+
+```julia
+JSON.json("A & B"; escape_html=true)
+# "\"A \\u0026 B\""
+```
+
 ### Pretty Printing
 
 By default, [`JSON.json`](@ref) produces compact JSON without extra whitespace. For human-readable output:

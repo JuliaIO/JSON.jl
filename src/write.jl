@@ -529,9 +529,9 @@ All methods accept the following keyword arguments:
 - `allownan::Bool=false`: If `true`, allow `Inf`, `-Inf`, and `NaN` in the output.
   If `false`, throw an error if `Inf`, `-Inf`, or `NaN` is encountered.
 
-- `escape_html::Bool=false`: If `true`, additionally escape `<`, `>`, `&`, `U+2028`,
-  and `U+2029` as `\\uXXXX` sequences so the serialized JSON is safe to embed
-  directly inside HTML `<script>` tags (for example `<script type="application/ld+json">`).
+- `escape_html::Bool=false`: Escape `<`, `>`, `&`, `U+2028` and `U+2029` as
+  `\\uXXXX` sequences in string values and object keys. This option leaves
+  raw `JSONText` and custom non-finite number spellings unchanged.
 
 - `jsonlines::Bool=false`: If `true`, input must be array-like and the output will be written in the JSON Lines format,
   where each element of the array is written on a separate line (i.e. separated by a single newline character '\`\\n\`').
@@ -1187,49 +1187,46 @@ _string(buf, pos, x::LazyValues, io, bufsize, escape_html::Bool=false) =
 function _string(buf, pos, x::AbstractString, io, bufsize, escape_html::Bool=false)
     # the escape tables and the byte buffer take UTF-8 code units
     codeunit(x) === UInt8 || return _string(buf, pos, String(x), io, bufsize, escape_html)
+    escape_html && return _htmlstring(buf, pos, x, io, bufsize)
     sz = ncodeunits(x)
-    el = escape_html ? html_escapelength(x) : escapelength(x)
+    el = escapelength(x)
     @checkn (el + 2)
     @inbounds buf[pos] = UInt8('"')
     pos += 1
     if el > sz
-        if escape_html
-            i = 1
-            while i <= sz
-                @inbounds b = codeunit(x, i)
-                if b == 0xe2 && i + 2 <= sz && @inbounds(codeunit(x, i + 1) == 0x80)
-                    @inbounds b2 = codeunit(x, i + 2)
-                    if b2 == 0xa8 || b2 == 0xa9
-                        @inbounds buf[pos] = UInt8('\\')
-                        @inbounds buf[pos + 1] = UInt8('u')
-                        @inbounds buf[pos + 2] = UInt8('2')
-                        @inbounds buf[pos + 3] = UInt8('0')
-                        @inbounds buf[pos + 4] = UInt8('2')
-                        @inbounds buf[pos + 5] = b2 == 0xa8 ? UInt8('8') : UInt8('9')
-                        pos += 6
-                        i += 3
-                        continue
-                    end
-                end
-                @inbounds escbytes = HTML_ESCAPECHARS[b + 1]
-                for j = 1:length(escbytes)
-                    @inbounds buf[pos] = escbytes[j]
-                    pos += 1
-                end
-                i += 1
-            end
-        else
-            for i = 1:sz
-                @inbounds escbytes = ESCAPECHARS[codeunit(x, i) + 1]
-                for j = 1:length(escbytes)
-                    @inbounds buf[pos] = escbytes[j]
-                    pos += 1
-                end
+        for i = 1:sz
+            @inbounds escbytes = ESCAPECHARS[codeunit(x, i) + 1]
+            for j = 1:length(escbytes)
+                @inbounds buf[pos] = escbytes[j]
+                pos += 1
             end
         end
     else
         @simd for i = 1:sz
             @inbounds buf[pos] = codeunit(x, i)
+            pos += 1
+        end
+    end
+    @inbounds buf[pos] = UInt8('"')
+    return pos + 1
+end
+
+function _htmlstring(buf, pos, x, io, bufsize)
+    n = ncodeunits(x)
+    i = 1
+    len = 2
+    while i <= n
+        bytes, i = html_escape(x, i, n)
+        len += length(bytes)
+    end
+    @checkn len
+    @inbounds buf[pos] = UInt8('"')
+    pos += 1
+    i = 1
+    while i <= n
+        bytes, i = html_escape(x, i, n)
+        for b in bytes
+            @inbounds buf[pos] = b
             pos += 1
         end
     end

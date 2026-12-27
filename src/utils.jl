@@ -112,42 +112,31 @@ end
 const ESCAPECHARS = [escaped(b) for b = 0x00:0xff]
 const ESCAPELENS = [length(x) for x in ESCAPECHARS]
 
-function html_escaped(b)
-    b == UInt8('<') && return UInt8[UInt8('\\'), UInt8('u'), UInt8('0'), UInt8('0'), UInt8('3'), UInt8('c')]
-    b == UInt8('>') && return UInt8[UInt8('\\'), UInt8('u'), UInt8('0'), UInt8('0'), UInt8('3'), UInt8('e')]
-    b == UInt8('&') && return UInt8[UInt8('\\'), UInt8('u'), UInt8('0'), UInt8('0'), UInt8('2'), UInt8('6')]
-    return escaped(b)
+const HTML_ESCAPECHARS = let table = copy(ESCAPECHARS)
+    table[UInt8('<') + 1] = Vector{UInt8}("\\u003c")
+    table[UInt8('>') + 1] = Vector{UInt8}("\\u003e")
+    table[UInt8('&') + 1] = Vector{UInt8}("\\u0026")
+    table
 end
+const LINE_SEPARATOR = Vector{UInt8}("\\u2028")
+const PARAGRAPH_SEPARATOR = Vector{UInt8}("\\u2029")
 
-const HTML_ESCAPECHARS = [html_escaped(b) for b = 0x00:0xff]
-const HTML_ESCAPELENS = [length(x) for x in HTML_ESCAPECHARS]
+# The size and write passes must agree on how many UTF-8 bytes each escape consumes.
+@inline function html_escape(str, i, n)
+    @inbounds b = codeunit(str, i)
+    if b == 0xe2 && i <= n - 2 && @inbounds(codeunit(str, i + 1) == 0x80)
+        @inbounds last = codeunit(str, i + 2)
+        last == 0xa8 && return LINE_SEPARATOR, i + 3
+        last == 0xa9 && return PARAGRAPH_SEPARATOR, i + 3
+    end
+    return @inbounds(HTML_ESCAPECHARS[b + 1]), i + 1
+end
 
 function escapelength(str)
     x = 0
     @simd for i = 1:ncodeunits(str)
         @inbounds len = ESCAPELENS[codeunit(str, i) + 1]
         x += len
-    end
-    return x
-end
-
-# UTF-8 U+2028 (E2 80 A8) and U+2029 (E2 80 A9) break JS string literals inside
-# <script> blocks in older parsers, so escape_html emits \u2028 and \u2029 too.
-function html_escapelength(str)
-    x = 0
-    sz = ncodeunits(str)
-    i = 1
-    while i <= sz
-        @inbounds b = codeunit(str, i)
-        if b == 0xe2 && i + 2 <= sz &&
-           @inbounds(codeunit(str, i + 1) == 0x80) &&
-           (@inbounds(codeunit(str, i + 2) == 0xa8) || @inbounds(codeunit(str, i + 2) == 0xa9))
-            x += 6
-            i += 3
-        else
-            @inbounds x += HTML_ESCAPELENS[b + 1]
-            i += 1
-        end
     end
     return x
 end

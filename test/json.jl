@@ -1200,6 +1200,13 @@ end
     n = JSON.json_into!(buf, 1, (; s = "<>&"); escape_html=true)
     @test String(buf[1:n-1]) == "{\"s\":\"\\u003c\\u003e\\u0026\"}"
     @test String(JSON.json(Vector{UInt8}, "<&>"; escape_html=true)) == "\"\\u003c\\u0026\\u003e\""
+    for s in ("", "\n\t\"\\", "€—", "\u2028a\u2029", "a\u2028\u2029b", "\u2028"^20)
+        data = Dict(s => s)
+        JSON.json(io, data; escape_html=true, bufsize=1)
+        output = String(take!(io))
+        @test output == JSON.json(data; escape_html=true)
+        @test JSON.parse(output) == data
+    end
     # Non-U+2028/2029 3-byte UTF-8 sequences starting with 0xe2 (e.g. '€' = E2 82 AC, '—' = E2 80 94) stay intact.
     utf8_mix = "€—\u2028\u2029<"
     @test JSON.json(utf8_mix; escape_html=true) == "\"€—\\u2028\\u2029\\u003c\""
