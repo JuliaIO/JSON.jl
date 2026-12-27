@@ -186,26 +186,6 @@ function unsafe_unescape_to_buffer(src::Ptr{UInt8}, n::Int, dst::Ptr{UInt8})
     # the last position a whole word can start at (none on a big-endian machine)
     last8 = ENDIAN_BOM == 0x04030201 ? n - 7 : 0
     while i <= n
-        if i <= last8
-            # copy the bytes before the next `\` 8 at a time. Every escape is longer than
-            # what it decodes to, so `len <= i`, and a word stored at `len` ends within `dst`'s
-            # `n` bytes. The bytes it stores from the `\` on are overwritten by what follows or
-            # lie past the decoded length.
-            while i <= last8
-                w = unsafe_load(Ptr{UInt64}(src + (i - 1)))
-                unsafe_store!(Ptr{UInt64}(dst + (len - 1)), w)
-                m = backslashbytes(w)
-                if m != 0
-                    k = trailing_zeros(m) >> 3
-                    i += k
-                    len += k
-                    break
-                end
-                i += 8
-                len += 8
-            end
-            i > n && break
-        end
         b = unsafe_load(src, i)
         if b == UInt8('\\')
             i += 1
@@ -231,6 +211,23 @@ function unsafe_unescape_to_buffer(src::Ptr{UInt8}, n::Int, dst::Ptr{UInt8})
             end
             b = reverseescapechar(b)
             b == 0x00 && invalid_escape(src, n)
+        elseif i <= last8
+            # Escapes shrink, so len <= i and the whole word fits in dst. Bytes
+            # from the first backslash on are overwritten or past the final length.
+            while i <= last8
+                w = unsafe_load(Ptr{UInt64}(src + (i - 1)))
+                unsafe_store!(Ptr{UInt64}(dst + (len - 1)), w)
+                mask = backslashbytes(w)
+                if mask != 0
+                    k = trailing_zeros(mask) >> 3
+                    i += k
+                    len += k
+                    break
+                end
+                i += 8
+                len += 8
+            end
+            continue
         end
         unsafe_store!(dst, b, len)
         len += 1
