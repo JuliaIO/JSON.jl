@@ -81,6 +81,76 @@ function Base.getindex(d::Issue447OrderedDict, key)
     throw(KeyError(key))
 end
 
+# Mutable records use the cached string in the general writer.
+mutable struct OneFieldWrite
+    alpha::Int
+end
+mutable struct FourFieldWrite
+    alpha::Int
+    beta::Int
+    gamma::Int
+    delta::Int
+end
+struct UppercaseKeys <: JSON.JSONStyle end
+StructUtils.lowerkey(::UppercaseKeys, name::Symbol) = uppercase(String(name))
+
+# StructUtils' `lowerfieldname` (2.13) hands the writer each field name's string, made once
+@testset "struct field names are written without allocating" begin
+    @test JSON.json(FourFieldWrite(1, 2, 3, 4)) == "{\"alpha\":1,\"beta\":2,\"gamma\":3,\"delta\":4}"
+    @test JSON.json(OneFieldWrite(1); style=UppercaseKeys()) == "{\"ALPHA\":1}"
+    if isdefined(JSON.StructUtils, :lowerfieldname)
+        one, four = OneFieldWrite(1), FourFieldWrite(1, 2, 3, 4)
+        JSON.json(one); JSON.json(four)
+        # Adding three fields must not allocate three more key strings.
+        @test @allocations(JSON.json(four)) <= @allocations(JSON.json(one))
+    end
+end
+
+@noarg mutable struct FieldOptions
+    absent::String
+    empty::String = ""
+    renamed::String = "ok" & (json=(name=:new_name,),)
+    hidden::Int = 2 & (json=(ignore=true,),)
+    count::Int = 2 & (json=(lower=x -> x + 1,),)
+end
+
+@testset "struct field names and object keys" begin
+    for name in ("", "ordinary", "café", "雪", "line\n\"\\\x01\x7f", "<a&b>\u2028\u2029",
+                 "a\"β"^150)
+        key = Symbol(name)
+        record = NamedTuple{(key,)}((42,))
+        expected = "{" * JSON.json(name) * ":42}"
+        @test JSON.json(record) == expected
+        @test JSON.json([record, record]) == "[$expected,$expected]"
+        @test JSON.json(record; escape_html=true) ==
+            "{" * JSON.json(name; escape_html=true) * ":42}"
+        buf = UInt8[0xaa]
+        pos = JSON.json_into!(buf, 2, record)
+        @test buf[1] == 0xaa
+        @test String(buf[2:pos-1]) == expected
+        @test JSON.json(Dict(key => 42)) == expected
+        @test JSON.json(record; pretty=true) == "{\n  " * JSON.json(name) * ": 42\n}"
+        io = IOBuffer()
+        JSON.json(io, record; bufsize=1)
+        @test String(take!(io)) == expected
+        if isdefined(StructUtils, :lowerfieldname)
+            style = JSON.JSONWriteStyle{typeof(record)}()
+            field = StructUtils.lowerfieldname(style, key, name)
+            @test field == name
+            @test field.encoded == JSON.json(name) * ":"
+            @test StructUtils.lowerfieldname(style, :other, "other") == "other"
+            @test StructUtils.lowerfieldname(JSON.JSONWriteStyle(), key, name) === name
+            @test JSON.json(field) == JSON.json(name)
+        end
+    end
+
+    row = FieldOptions()
+    @test JSON.json(row) == "{\"absent\":null,\"empty\":\"\",\"new_name\":\"ok\",\"count\":3}"
+    @test JSON.json(row; omit_null=true, omit_empty=true) == "{\"new_name\":\"ok\",\"count\":3}"
+    @test JSON.json(row; style=UppercaseKeys(), omit_null=true, omit_empty=true) ==
+        "{\"NEW_NAME\":\"ok\",\"COUNT\":3}"
+end
+
 @enum JsonFruit Apple Orange
 
 struct ClosedStyle <: JSON.JSONStyle end

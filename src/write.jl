@@ -806,6 +806,35 @@ macro checkn(n)
     end)
 end
 
+# StructUtils visitors must see a string equal to the original field name.
+# Keep the quoted, escaped key and colon alongside it for ordinary JSON.
+struct FieldName <: AbstractString
+    name::String
+    encoded::String
+end
+Base.ncodeunits(s::FieldName) = ncodeunits(s.name)
+Base.codeunit(::FieldName) = UInt8
+Base.codeunit(s::FieldName, i::Integer) = codeunit(s.name, i)
+Base.isvalid(s::FieldName, i::Int) = isvalid(s.name, i)
+Base.iterate(s::FieldName, i::Int=1) = iterate(s.name, i)
+Base.String(s::FieldName) = s.name
+
+@inline function _writekey(buf, pos, key::FieldName, io, bufsize, escape_html)
+    escape_html && return _writekey(buf, pos, key.name, io, bufsize, true)
+    bytes = key.encoded
+    n = sizeof(bytes)
+    @checkn n
+    GC.@preserve buf bytes unsafe_copyto!(pointer(buf, pos), pointer(bytes), n)
+    return pos + n
+end
+
+@inline function _writekey(buf, pos, key, io, bufsize, escape_html)
+    pos = _string(buf, pos, checkkey(key), io, bufsize, escape_html)
+    @checkn 1
+    buf[pos] = UInt8(':')
+    return pos + 1
+end
+
 # A flat object has no mutable descendants to track for circular references.
 # Limit specialization to short records. The estimate affects allocation only,
 # never the bounds checks in the writers.
@@ -861,10 +890,7 @@ end
     io, bufsize = nothing, 0
     @checkn 1
     buf[pos] = pos == f.start ? UInt8('{') : UInt8(',')
-    pos = _string(buf, pos + 1, checkkey(key), io, bufsize)
-    @checkn 1
-    buf[pos] = UInt8(':')
-    pos += 1
+    pos = _writekey(buf, pos + 1, key, nothing, 0, false)
     if value === f.parent && ismutabletype(typeof(value))
         pos = _null(buf, pos, io, bufsize)
     elseif value isa Union{Float32,Float64}
@@ -1024,10 +1050,7 @@ for sig in (:((f::WriteClosure{JS, arraylike, I})(key, val) where {JS, arraylike
         pos = indent(buf, pos, ind, f.depth, io, bufsize)
         # if not an array, we need to write the key + ':'
         if !arraylike
-            pos = _string(buf, pos, checkkey(key), io, bufsize, f.opts.escape_html)
-            @checkn 1
-            buf[pos] = UInt8(':')
-            pos += 1
+            pos = _writekey(buf, pos, key, io, bufsize, f.opts.escape_html)
             if ind > 0
                 @checkn 1
                 buf[pos] = UInt8(' ')
@@ -1038,6 +1061,12 @@ for sig in (:((f::WriteClosure{JS, arraylike, I})(key, val) where {JS, arraylike
         if is_circ_ref
             # if so, it's a circular reference! so we just write `null`
             pos = _null(buf, pos, io, bufsize)
+        # Inline scalar writes here so the field visitor stays shared across
+        # records. These values cannot introduce circular references.
+        elseif val isa Union{SmallInteger, Float16, Float32, Float64}
+            pos = @inline _number(buf, pos, val, f.opts, io, bufsize)
+        elseif val isa FlatLeaf
+            pos = @inline json!(buf, pos, val, f.opts, f.ancestor_stack, io, ind, f.depth, bufsize)
         else
             track_ref && push!(f.ancestor_stack, val)
             pos = json!(buf, pos, val, f.opts, f.ancestor_stack, io, ind, f.depth, bufsize)
@@ -1159,7 +1188,9 @@ function json!(buf, pos, x, opts::WriteOptions, ancestor_stack::Union{Nothing, V
                     end
                 end
             else
-                StructUtils.applyeach(opts.style, c, x)
+                # Only the visitor needs the record type to reuse encoded keys.
+                style = opts.style isa JSONWriteStyle && _flat_size(T) > 0 ? JSONWriteStyle{T}() : opts.style
+                StructUtils.applyeach(style, c, x)
             end
             # get updated pos
             pos = unsafe_load(c.pos)
@@ -1242,6 +1273,28 @@ function _htmlstring(buf, pos, x, io, bufsize)
     end
     @inbounds buf[pos] = UInt8('"')
     return pos + 1
+end
+
+if isdefined(StructUtils, :lowerfieldname)
+    function _encodedname(name::Symbol)
+        str = String(name)
+        buf = Vector{UInt8}(undef, escapelength(str) + 3)
+        pos = _string(buf, 1, str, nothing, 0)
+        buf[pos] = UInt8(':')
+        return FieldName(str, String(buf))
+    end
+
+    # StructUtils passes literal field names, so the index and the tuple
+    # lookup fold to a constant. A visitor can also supply a dynamic name.
+    @generated function StructUtils.lowerfieldname(::JSONWriteStyle{T}, name::Symbol, str::String) where {T}
+        _is_flat_type(T) || return :str
+        names = map(_encodedname, fieldnames(T))
+        return quote
+            Base.@_inline_meta
+            i = Base.fieldindex(T, name, false)
+            i == 0 ? str : getfield($(QuoteNode(names)), i)
+        end
+    end
 end
 
 """
