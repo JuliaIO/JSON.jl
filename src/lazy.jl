@@ -1147,12 +1147,14 @@ end
 # efficiently skip over a JSON value
 # for object/array/string/number, we pass no-op functions
 # and for bool/null, we just skip the appropriate number of bytes
+# The context is passed explicitly: in precompiled code, the method that fills in its default
+# is a separate call for every array and object.
 function skip(x::LazyValues)
     T = gettype(x)
     if T == JSONTypes.OBJECT
-        return applyobject((k, v) -> 0, x)
+        return applyobject((k, v) -> 0, x, nothing)
     elseif T == JSONTypes.ARRAY
-        return applyarray((i, v) -> 0, x)
+        return applyarray((i, v) -> 0, x, nothing)
     elseif T == JSONTypes.STRING
         _, pos = parsestring(x)
         return pos
