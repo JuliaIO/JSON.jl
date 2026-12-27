@@ -112,6 +112,26 @@ end
 const ESCAPECHARS = [escaped(b) for b = 0x00:0xff]
 const ESCAPELENS = [length(x) for x in ESCAPECHARS]
 
+const HTML_ESCAPECHARS = let table = copy(ESCAPECHARS)
+    table[UInt8('<') + 1] = Vector{UInt8}("\\u003c")
+    table[UInt8('>') + 1] = Vector{UInt8}("\\u003e")
+    table[UInt8('&') + 1] = Vector{UInt8}("\\u0026")
+    table
+end
+const LINE_SEPARATOR = Vector{UInt8}("\\u2028")
+const PARAGRAPH_SEPARATOR = Vector{UInt8}("\\u2029")
+
+# The size and write passes must agree on how many UTF-8 bytes each escape consumes.
+@inline function html_escape(str, i, n)
+    @inbounds b = codeunit(str, i)
+    if b == 0xe2 && i <= n - 2 && @inbounds(codeunit(str, i + 1) == 0x80)
+        @inbounds last = codeunit(str, i + 2)
+        last == 0xa8 && return LINE_SEPARATOR, i + 3
+        last == 0xa9 && return PARAGRAPH_SEPARATOR, i + 3
+    end
+    return @inbounds(HTML_ESCAPECHARS[b + 1]), i + 1
+end
+
 function escapelength(str)
     x = 0
     @simd for i = 1:ncodeunits(str)
