@@ -97,15 +97,19 @@ struct FourFieldWrite
     gamma::Int
     delta::Int
 end
-jsonfields(x) = JSON.json(x)
+# An explicit option uses the general writer, including for flat records.
+jsonfields(x) = JSON.json(x; sort_keys=false)
+struct UppercaseKeys <: JSON.JSONStyle end
+StructUtils.lowerkey(::UppercaseKeys, name::Symbol) = uppercase(String(name))
 
 # StructUtils' `lowerfieldname` (2.13) hands the writer each field name's string, made once
 @testset "struct field names are written without allocating" begin
     @test JSON.json(FourFieldWrite(1, 2, 3, 4)) == "{\"alpha\":1,\"beta\":2,\"gamma\":3,\"delta\":4}"
+    @test JSON.json(OneFieldWrite(1); style=UppercaseKeys()) == "{\"ALPHA\":1}"
     if isdefined(JSON.StructUtils, :lowerfieldname)
         one, four = OneFieldWrite(1), FourFieldWrite(1, 2, 3, 4)
         jsonfields(one); jsonfields(four)
-        # a `String` per field name before: three more for four fields than for one
+        # Adding three fields must not allocate three more key strings.
         @test @allocations(jsonfields(four)) <= @allocations(jsonfields(one))
     end
 end

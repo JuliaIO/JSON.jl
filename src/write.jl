@@ -494,9 +494,8 @@ end
 
 StructUtils.lowerkey(::JSONStyle, s::AbstractString) = s
 StructUtils.lowerkey(::JSONStyle, sym::Symbol) = String(sym)
-# A struct's field names: `str` is `String(name)`, made once when the struct's `applyeach` is
-# compiled, so writing a field name allocates nothing. Only for the default style, since a
-# custom style may lower `Symbol` keys its own way.
+# StructUtils supplies a cached string for generated field names. Custom
+# styles still lower Symbol keys through their own lowerkey method.
 if isdefined(StructUtils, :lowerfieldname)
     StructUtils.lowerfieldname(::JSONWriteStyle, ::Symbol, str::String) = str
 end
