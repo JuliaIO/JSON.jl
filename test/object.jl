@@ -666,8 +666,40 @@ end
     # the results Base's generic `AbstractDict` methods give, which insert with `setindex!`
     setindex_all!(obj, kvs) = (for (k, v) in kvs; obj[k] = v; end; obj)
     same(a, b) = typeof(a) == typeof(b) && isequal(collect(a), collect(b))
-    generic_eq(l, r) = invoke(==, Tuple{AbstractDict,AbstractDict}, l, r)
-    generic_isequal(l, r) = invoke(isequal, Tuple{AbstractDict,AbstractDict}, l, r)
+    # equality compares entries as a multiset of pairs: Base's generic `AbstractDict`
+    # methods look each pair up by key, which is not symmetric for repeated keys
+    function multiset_equal(valcmp, l, r)
+        length(l) == length(r) || return false
+        rpairs = collect(r)
+        used = falses(length(rpairs))
+        anymissing = false
+        for (k, v) in l
+            match = missingmatch = 0
+            for i in eachindex(rpairs)
+                used[i] && continue
+                isequal(rpairs[i].first, k) || continue
+                eq = valcmp(rpairs[i].second, v)
+                if eq === true
+                    match = i
+                    break
+                elseif ismissing(eq) && missingmatch == 0
+                    missingmatch = i
+                end
+            end
+            if match == 0
+                missingmatch == 0 && return false
+                match = missingmatch
+                anymissing = true
+            end
+            used[match] = true
+        end
+        return anymissing ? missing : true
+    end
+    @test !(JSON.Object("a" => 1, "a" => 1) == JSON.Object("a" => 1, "b" => 2))
+    @test !(JSON.Object("a" => 1, "b" => 2) == JSON.Object("a" => 1, "a" => 1))
+    @test !isequal(JSON.Object("a" => 1, "a" => 1), JSON.Object("a" => 1, "b" => 2))
+    @test JSON.Object("a" => 1, "a" => 2) == JSON.Object("a" => 2, "a" => 1)
+    @test !(JSON.Object("a" => 1, "b" => 2, "a" => 1) == JSON.Object("a" => 1, "b" => 2, "b" => 2))
 
     # few distinct keys, so objects repeat keys; sizes cross the 5-key set and 16-key table thresholds
     pool = [string(c) for c in 'a':'x']
@@ -685,9 +717,9 @@ end
         keep = p -> isodd(length(p.first) + hash(p.first) % 3)
         @test same(filter(keep, o), setindex_all!(JSON.Object{String,Any}(), Iterators.filter(keep, o)))
         for r in (o, copy(o), JSON.Object{String,Any}(reverse(kvs)), JSON.Object{String,Any}(kvs[1:end-1]), JSON.Object{String,Any}(push!(kvs[2:end], "a" => 1)))
-            @test isequal(o == r, generic_eq(o, r))
-            @test isequal(r == o, generic_eq(r, o))
-            @test isequal(o, r) === generic_isequal(o, r)
+            @test isequal(o == r, multiset_equal(==, o, r))
+            @test isequal(r == o, multiset_equal(==, r, o))
+            @test isequal(o, r) === multiset_equal(isequal, o, r)
         end
         # parse! into an object that may already repeat keys updates as `setindex!` does
         new = Pair{String,Any}[pool[mod(seed * 5 + 2i, 24) + 1] => Any[1, 2.5, nothing][mod(seed + i, 3) + 1] for i in 1:mod(seed, 13)]
