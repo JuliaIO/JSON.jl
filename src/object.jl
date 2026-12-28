@@ -382,24 +382,66 @@ function Base.filter(f, d::Object)
     return df
 end
 
-# Base's `AbstractDict` `==`/`isequal`: each pair of `l` is looked up in `r` (its first
-# entry for a repeated key), in a table instead of a scan of `r` for larger objects.
+# `==`/`isequal` compare the entries as a multiset of pairs, so repeated keys (which
+# the pair and iterator constructors preserve) count as many times as they occur.
+# Looking each pair of `l` up in `r`, as Base's `AbstractDict` methods do, is not
+# symmetric for repeated keys: `Object("a" => 1, "a" => 1)` would equal
+# `Object("a" => 1, "b" => 2)`, but not the other way around. Larger objects group
+# `r`'s values by key in a table instead of scanning `r` for each pair of `l`.
 Base.:(==)(l::Object{K}, r::Object{K}) where {K} = objectequal(==, l, r)
 Base.isequal(l::Object{K}, r::Object{K}) where {K} = l === r || objectequal(isequal, l, r)
 
 function objectequal(valcmp, l::Object{K}, r::Object{K,V}) where {K,V}
     n = length(l)
     n == length(r) || return false
-    nodes = n <= SCAN_LIMIT ? nothing : nodetable(r, n)
     anymissing = false
-    for (k, v) in l
-        node = nodes === nothing ? find_node_by_key(r, k) : get(nodes, k, nothing)
-        node === nothing && return false
-        eq = valcmp(_v(node)::V, v)
-        if ismissing(eq)
-            anymissing = true
-        elseif !eq
-            return false
+    if n <= SCAN_LIMIT
+        rpairs = collect(r)
+        used = falses(n)
+        for (k, v) in l
+            match = missingmatch = 0
+            for i in 1:n
+                used[i] && continue
+                isequal(rpairs[i].first, k) || continue
+                eq = valcmp(rpairs[i].second, v)
+                if eq === true
+                    match = i
+                    break
+                elseif ismissing(eq) && missingmatch == 0
+                    missingmatch = i
+                end
+            end
+            if match == 0
+                missingmatch == 0 && return false
+                match = missingmatch
+                anymissing = true
+            end
+            used[match] = true
+        end
+    else
+        groups = sizehint!(Dict{K, Vector{V}}(), n)
+        for (k, v) in r
+            push!(get!(Vector{V}, groups, k), v)
+        end
+        for (k, v) in l
+            vals = get(groups, k, nothing)
+            (vals === nothing || isempty(vals)) && return false
+            match = missingmatch = 0
+            for i in eachindex(vals)
+                eq = valcmp(vals[i], v)
+                if eq === true
+                    match = i
+                    break
+                elseif ismissing(eq) && missingmatch == 0
+                    missingmatch = i
+                end
+            end
+            if match == 0
+                missingmatch == 0 && return false
+                match = missingmatch
+                anymissing = true
+            end
+            deleteat!(vals, match)
         end
     end
     return anymissing ? missing : true
