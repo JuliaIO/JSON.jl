@@ -636,7 +636,7 @@ function applyvalue(f, x::LazyValues, null, template::Template)
     type = gettype(x)
     if type == JSONTypes.OBJECT
         obj = Object{String,Any}()
-        pos = applyobject(ObjectClosure(obj, null, templatenode(template, null)), x, _contextof(null))
+        pos = _applyobject(_contextof(null), ObjectClosure(obj, null, templatenode(template, null)), x)
         f(obj)
         return pos
     elseif type == JSONTypes.ARRAY
@@ -646,7 +646,7 @@ function applyvalue(f, x::LazyValues, null, template::Template)
         resize!(arr, 0)
         t = template.value
         first = Template(t isa Vector{Any} && t !== _untypednull(null) && !isempty(t) ? @inbounds(t[1]) : nothing)
-        pos = applyarray((_, v) -> applyvalue(val -> push!(arr, val), v, null, elementtemplate(arr, first, v)), x, _contextof(null))
+        pos = _applyarray(_contextof(null), (_, v) -> applyvalue(val -> push!(arr, val), v, null, elementtemplate(arr, first, v)), x)
         f(arr)
         return pos
     elseif type == JSONTypes.STRING
@@ -752,7 +752,7 @@ end
 # `juliac --trim` from compiling them (Julia 1.14) or a later default-style parse (1.13).
 function _makeobjectvalue(st::JSONReadStyle, ::Type{O}, x::LazyValues) where {O<:Object}
     obj = StructUtils.initialize(st, O, x)
-    pos = applyobject(ObjectClosure(obj, st), x, _contextof(st))
+    pos = _applyobject(_contextof(st), ObjectClosure(obj, st), x)
     return obj, pos
 end
 
@@ -809,7 +809,7 @@ StructUtils.make(st::_DefaultReadStyle, ::Type{O}, x::LazyValues) where {O<:Obje
 function StructUtils.make!(st::_DefaultReadStyle, obj::Object, x::LazyValues)
     gettype(x) == JSONTypes.OBJECT ||
         return @invoke StructUtils.make!(st::StructStyle, obj::Any, x::Any)
-    return applyobject(appendclosure(obj, st), x, _contextof(st))
+    return _applyobject(_contextof(st), appendclosure(obj, st), x)
 end
 # `Object{String,Any}` is also an `AbstractDict{String,Any}`, which has its own method below
 StructUtils.make(st::_DirectReadStyle, ::Type{Object{String,Any}}, x::LazyValues) =
