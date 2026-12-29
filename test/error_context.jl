@@ -283,3 +283,41 @@ end
     @test err.cause isa JSON.DuplicateKeyError
 end
 end
+
+abstract type RecursiveShape end
+struct RecursiveCircle <: RecursiveShape
+    r::Float64
+end
+struct RecursiveRect <: RecursiveShape
+    w::Float64
+    h::Float64
+end
+struct RecursiveGroup <: RecursiveShape
+    shapes::Vector{RecursiveShape}
+    clip::Union{Nothing,RecursiveShape}
+end
+JSON.@choosetype RecursiveShape x -> x.type[] == "circle" ? RecursiveCircle :
+    x.type[] == "rect" ? RecursiveRect : RecursiveGroup
+
+struct WidenedContextProbe end
+(::WidenedContextProbe)(k, v) = 0
+
+@testset "unknown context types do not multiply inference" begin
+    probe = only(methods(WidenedContextProbe()))
+    infer(style) = only(Base.return_types(JSON.StructUtils.applyeach,
+        (style, WidenedContextProbe, JSON.LazyValue{String})))
+    infer(JSON.JSONReadStyle)
+    @test all(isnothing, Base.specializations(probe))
+    # a known context still resolves statically
+    st = JSON.JSONReadStyle{JSON.Object{String,Any}}(nothing)
+    context = JSON._ErrorContext(JSON.lazy("{}"))
+    @test infer(typeof(st)) == Int
+    @test infer(typeof(JSON._contextstyle(st, context))) == Int
+
+    # Compiling this parse allocates about 0.4 GiB on Julia 1.10, and 5 to 9 GiB when any
+    # traversal infers its callback once per context. Allocations do not vary with load.
+    text = """{"type":"group","shapes":[{"type":"circle","r":1}]}"""
+    bytes = @allocated shape = @eval JSON.parse($text, RecursiveShape)
+    @test shape.shapes == [RecursiveCircle(1.0)]
+    @test bytes < 2.0e9
+end

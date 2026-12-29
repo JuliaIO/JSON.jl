@@ -202,13 +202,26 @@ Selectors.@selectors LazyValues
 
 Base.lastindex(x::LazyValues) = length(x)
 
+# `applyobject` and `applyarray` with a context that inference may not know: it can widen
+# a recursive style until the context type is lost. Inferring `f` for each possible context
+# would then repeat at every level of nesting and take exponential time. `@max_methods 1`
+# leaves such calls to runtime dispatch; a known context still resolves statically.
+# Pass every `_contextof` result through these: mixing them with direct calls made
+# `juliac --trim=safe` fail on Julia 1.13.
+Base.Experimental.@max_methods 1 function _applyobject end
+_applyobject(::Nothing, f::F, x::LazyValues) where {F} = applyobject(f, x)
+_applyobject(context, f::F, x::LazyValues) where {F} = applyobject(f, x, context)
+Base.Experimental.@max_methods 1 function _applyarray end
+_applyarray(::Nothing, f::F, x::LazyValues) where {F} = applyarray(f, x)
+_applyarray(context, f::F, x::LazyValues) where {F} = applyarray(f, x, context)
+
 # this ensures LazyValues can be "sources" in StructUtils.make
 function StructUtils.applyeach(st::StructUtils.StructStyle, f, x::LazyValues)
     type = gettype(x)
     if type == JSONTypes.OBJECT
-        return applyobject(f, x, _contextof(st))
+        return _applyobject(_contextof(st), f, x)
     elseif type == JSONTypes.ARRAY
-        return applyarray(f, x, _contextof(st))
+        return _applyarray(_contextof(st), f, x)
     end
     typename = get(JSONTypes.names, type, "UNKNOWN")
     throw(ArgumentError(string(
